@@ -20,7 +20,11 @@
 
 #include "batch_extractor.h"
 
+#include <cstdint>
+#include <optional>
+
 #include "cluster/redis_slot.h"
+#include "common/string_util.h"
 #include "logging.h"
 #include "parse_util.h"
 #include "server/redis_reply.h"

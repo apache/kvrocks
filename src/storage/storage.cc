@@ -31,6 +31,7 @@
 #include <rocksdb/utilities/table_properties_collectors.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -449,6 +450,24 @@ Status Storage::CreateBackup(uint64_t *sequence_number) {
       WARN("[storage] Failed to clean tmp backup. Error: {}", s.ToString());
     }
 
+    return {Status::NotOK, s.ToString()};
+  }
+
+  // fsync the parent directory so the rename, and the DestroyDB unlinks just
+  // before it, reach stable storage. Without this, a power cut can leave the
+  // previous backup in backup-dir after CreateBackup has already returned OK
+  // (issue 3836).
+  std::filesystem::path parent_path = std::filesystem::path(task_backup_dir).parent_path();
+  if (parent_path.empty()) {
+    parent_path = ".";
+  }
+  std::unique_ptr<rocksdb::Directory> parent_dir;
+  if (s = env_->NewDirectory(parent_path.string(), &parent_dir); !s.ok()) {
+    WARN("[storage] Failed to open the backup parent directory for fsync. Error: {}", s.ToString());
+    return {Status::NotOK, s.ToString()};
+  }
+  if (s = parent_dir->Fsync(); !s.ok()) {
+    WARN("[storage] Failed to fsync the backup parent directory. Error: {}", s.ToString());
     return {Status::NotOK, s.ToString()};
   }
 

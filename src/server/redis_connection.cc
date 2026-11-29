@@ -536,11 +536,8 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
 
     auto cmd_flags = attributes->GenerateFlags(cmd_tokens, *config);
 
-    // Defer MULTI/EXEC's pause check until WorkExclusivityGuard() is held so scanning
-    // queued command flags/config cannot race with a concurrent CONFIG SET.
-    const bool defer_exec_pause_check = is_multi_exec && util::EqualICase(cmd_name, "exec");
     // Push the command back and stop processing; it will be re-executed after unpause.
-    if (!defer_exec_pause_check && srv_->PauseConnIfNeeded(this, cmd_name, cmd_flags)) {
+    if (srv_->PauseConnIfNeeded(this, cmd_name, cmd_flags)) {
       multi_error_exit.Disable();  // Don't mark transaction as failed - we're deferring, not erroring
       to_process_cmds->push_front(std::move(cmd_tokens));
       return;
@@ -568,10 +565,9 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       // No lock guard, because 'exec' command has acquired 'WorkExclusivityGuard'
     } else if (cmd_flags & kCmdExclusive) {
       exclusivity = srv_->WorkExclusivityGuard();
-      // Re-evaluate flags and pause state after acquiring exclusivity so a concurrent
-      // CONFIG SET or CLIENT PAUSE completed while waiting for the lock is honored.
-      cmd_flags = attributes->GenerateFlags(cmd_tokens, *config);
-      if (srv_->PauseConnIfNeeded(this, cmd_name, cmd_flags)) {
+      // Re-check EXEC after acquiring exclusivity so a concurrent CLIENT PAUSE that
+      // completed while waiting on the lock is honored before the transaction runs.
+      if (util::EqualICase(cmd_name, "exec") && srv_->PauseConnIfNeeded(this, cmd_name, cmd_flags)) {
         multi_error_exit.Disable();
         to_process_cmds->push_front(std::move(cmd_tokens));
         return;
@@ -618,6 +614,9 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     multi_error_exit.Disable();
     // We don't execute commands, but queue them, and then execute in EXEC command
     if (is_multi_exec && !in_exec_ && !(cmd_flags & kCmdBypassMulti)) {
+      if (Server::ShouldPauseCmdInWriteMode(cmd_name, cmd_flags)) {
+        multi_has_write_cmd_ = true;
+      }
       multi_cmds_.emplace_back(std::move(cmd_tokens));
       Reply(redis::SimpleString("QUEUED"));
       continue;
@@ -760,6 +759,7 @@ void Connection::FlushKeyspaceEvents() {
 void Connection::ResetMultiExec() {
   in_exec_ = false;
   multi_error_ = false;
+  multi_has_write_cmd_ = false;
   multi_cmds_.clear();
   // Drop events from failed or aborted transactions.
   pending_keyspace_events_.clear();

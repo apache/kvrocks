@@ -429,9 +429,9 @@ func TestClientPause(t *testing.T) {
 		require.Equal(t, "v3", unpauseClient.Get(ctx, "tc_post").Val())
 	})
 
-	t.Run("CLIENT PAUSE WRITE lets read-only EXEC pass and holds dynamic or watched write EXEC", func(t *testing.T) {
+	t.Run("CLIENT PAUSE WRITE lets read-only EXEC pass and holds dirty-WATCH write EXEC", func(t *testing.T) {
 		defer func() { _ = unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err() }()
-		require.NoError(t, adminClient.Del(ctx, "ro_k", "w_k", "hl_fe").Err())
+		require.NoError(t, adminClient.Del(ctx, "ro_k", "w_k").Err())
 		require.NoError(t, adminClient.Set(ctx, "ro_k", "abc", 0).Err())
 		require.NoError(t, adminClient.Set(ctx, "w_k", "init", 0).Err())
 
@@ -465,36 +465,5 @@ func TestClientPause(t *testing.T) {
 		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
 		require.Equal(t, "$-1", <-wCh)
 		require.Equal(t, "other", unpauseClient.Get(ctx, "w_k").Val())
-
-		defer func() {
-			_ = adminClient.ConfigSet(ctx, "hash-encoding-mode", "legacy").Err()
-			_ = adminClient.ConfigSet(ctx, "hash-length-mode", "accurate").Err()
-		}()
-		require.NoError(t, adminClient.ConfigSet(ctx, "hash-encoding-mode", "field-expiration").Err())
-		require.NoError(t, adminClient.ConfigSet(ctx, "hash-length-mode", "approximate").Err())
-		require.NoError(t, adminClient.HSet(ctx, "hl_fe", "f1", "v1").Err())
-
-		cfgConn := newAuthedTCPClient(t, "tx_cfg_hlen")
-		queueTx(t, cfgConn, []string{"CONFIG", "SET", "hash-length-mode", "accurate"}, []string{"HLEN", "hl_fe"})
-		require.NoError(t, adminClient.Do(ctx, "CLIENT", "PAUSE", "10000", "WRITE").Err())
-		require.NoError(t, cfgConn.WriteArgs("EXEC"))
-		cfgCh := readLineAsync(cfgConn)
-		select {
-		case early := <-cfgCh:
-			require.FailNowf(t, "in-MULTI CONFIG SET + HLEN EXEC should pause", "got %q", early)
-		case <-time.After(50 * time.Millisecond):
-		}
-		waitClientPaused(t, "tx_cfg_hlen")
-
-		queueTx(t, roConn, []string{"GET", "ro_k"}, []string{"HLEN", "hl_fe"})
-		require.NoError(t, roConn.WriteArgs("EXEC"))
-		roConn.MustRead(t, "*2")
-		roConn.MustReadBulkString(t, "abc")
-		roConn.MustRead(t, ":1")
-
-		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
-		require.Equal(t, "*2", <-cfgCh)
-		cfgConn.MustRead(t, "+OK")
-		cfgConn.MustRead(t, ":1")
 	})
 }

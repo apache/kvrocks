@@ -200,14 +200,7 @@ func StartTLSServer(t testing.TB, configs map[string]string) *KvrocksServer {
 	configs["tls-key-file"] = filepath.Join(dir, "server.key")
 	configs["tls-ca-cert-file"] = filepath.Join(dir, "ca.crt")
 
-	addr, err := findFreePort()
-	require.NoError(t, err)
-	configs["tls-port"] = fmt.Sprintf("%d", addr.Port)
-
-	s := StartServer(t, configs)
-	s.tlsAddr = addr
-
-	return s
+	return startServer(t, true, configs, nil, true)
 }
 
 func StartServer(t testing.TB, configs map[string]string) *KvrocksServer {
@@ -220,15 +213,24 @@ func StartServerWithCLIOptions(
 	configs map[string]string,
 	options []string,
 ) *KvrocksServer {
+	return startServer(t, withConfigFile, configs, options, false)
+}
 
+func startServer(
+	t testing.TB,
+	withConfigFile bool,
+	configs map[string]string,
+	options []string,
+	withTLSPort bool,
+) *KvrocksServer {
 	b := *binPath
 	require.NotEmpty(t, b, "please set the binary path by `-binPath`")
 	cmd := exec.Command(b)
 
 	// findFreePort releases the port before Kvrocks binds it, so parallel tests can
 	// select the same port. SO_REUSEPORT lets both servers bind it, and clients may
-	// reach the wrong server. Serialize port selection and startup across test
-	// processes until the server is ready.
+	// reach the wrong server. Serialize selection of the main and TLS ports and
+	// startup across test processes until the server is ready.
 	lock, err := os.OpenFile(filepath.Join(*workspace, "server-start.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, lock.Close()) }()
@@ -240,6 +242,16 @@ func StartServerWithCLIOptions(
 		configs["bind"] = addr.IP.String()
 	}
 	configs["port"] = fmt.Sprintf("%d", addr.Port)
+
+	var tlsAddr *net.TCPAddr
+	if withTLSPort {
+		// findFreePort releases each port, so it can return the main port again.
+		for tlsAddr == nil || tlsAddr.Port == addr.Port {
+			tlsAddr, err = findFreePort()
+			require.NoError(t, err)
+		}
+		configs["tls-port"] = fmt.Sprintf("%d", tlsAddr.Port)
+	}
 
 	dir := *workspace
 	require.NotEmpty(t, dir, "please set the workspace by `-workspace`")
@@ -291,6 +303,7 @@ func StartServerWithCLIOptions(
 		t:       t,
 		cmd:     cmd,
 		addr:    addr,
+		tlsAddr: tlsAddr,
 		configs: configs,
 		clean: func(keepDir bool) {
 			require.NoError(t, stdout.Close())

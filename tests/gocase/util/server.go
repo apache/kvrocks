@@ -200,7 +200,7 @@ func StartTLSServer(t testing.TB, configs map[string]string) *KvrocksServer {
 	configs["tls-key-file"] = filepath.Join(dir, "server.key")
 	configs["tls-ca-cert-file"] = filepath.Join(dir, "ca.crt")
 
-	return startServer(t, true, configs, nil, true)
+	return startServer(t, true /* withConfigFile */, configs, nil, true /* withTLSPort */)
 }
 
 func StartServer(t testing.TB, configs map[string]string) *KvrocksServer {

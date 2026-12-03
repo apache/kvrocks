@@ -79,19 +79,19 @@ class TrackingEnv : public rocksdb::EnvWrapper {
     return target()->FileExists(fname);
   }
 
-  rocksdb::Status RenameFile(const std::string &src, const std::string &target) override {
+  rocksdb::Status RenameFile(const std::string &src, const std::string &dst) override {
     bool fail = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      auto it = std::find(renames_to_fail_.begin(), renames_to_fail_.end(), std::make_pair(src, target));
+      auto it = std::find(renames_to_fail_.begin(), renames_to_fail_.end(), std::make_pair(src, dst));
       if (it != renames_to_fail_.end()) {
         renames_to_fail_.erase(it);
         fail = true;
       }
     }
-    Record("rename:" + src + "->" + target);
+    Record("rename:" + src + "->" + dst);
     if (fail) return rocksdb::Status::IOError("injected RenameFile failure");
-    return target()->RenameFile(src, target);
+    return target()->RenameFile(src, dst);
   }
 
   rocksdb::Status NewDirectory(const std::string &name, std::unique_ptr<rocksdb::Directory> *result) override {

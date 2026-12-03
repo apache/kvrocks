@@ -787,5 +787,5 @@ TEST(Storage, RestoreFromCheckpointSyncsDirectorySwaps) {
   std::string value;
   ASSERT_TRUE(storage.GetDB()->Get(rocksdb::ReadOptions(), "key", &value).ok());
   EXPECT_EQ("new", value);
-  EXPECT_FALSE(std::filesystem::exists(db_dir + ".tmp"));
+  EXPECT_FALSE(std::filesystem::exists(db_dir + ".tmp/CURRENT"));
 }

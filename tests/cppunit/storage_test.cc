@@ -526,6 +526,8 @@ TEST(Storage, OpenRecoversInterruptedCheckpointSwap) {
   const auto db_dir = test_dir + "/db";
   std::filesystem::remove_all(test_dir, ec);
   ASSERT_FALSE(ec);
+  std::filesystem::create_directories(test_dir, ec);
+  ASSERT_FALSE(ec);
   auto cleanup = MakeDBDirCleanup(test_dir);
 
   Config config;
@@ -562,6 +564,8 @@ TEST(Storage, OpenPreservesOldDatabaseAfterCheckpointSwap) {
   const auto db_dir = test_dir + "/db";
   const auto checkpoint_dir = test_dir + "/sync_checkpoint";
   std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directories(test_dir, ec);
   ASSERT_FALSE(ec);
   auto cleanup = MakeDBDirCleanup(test_dir);
 
@@ -617,6 +621,8 @@ TEST(Storage, OpenRejectsFileExistsErrors) {
   const auto db_dir = test_dir + "/db";
   std::filesystem::remove_all(test_dir, ec);
   ASSERT_FALSE(ec);
+  std::filesystem::create_directories(test_dir, ec);
+  ASSERT_FALSE(ec);
   auto cleanup = MakeDBDirCleanup(test_dir);
 
   Config config;
@@ -667,6 +673,8 @@ TEST(Storage, RestoreFromCheckpointKeepsOldDatabaseWhenRollbackFails) {
   const auto db_dir = test_dir + "/db";
   const auto checkpoint_dir = test_dir + "/sync_checkpoint";
   std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directories(test_dir, ec);
   ASSERT_FALSE(ec);
   auto cleanup = MakeDBDirCleanup(test_dir);
 
@@ -725,6 +733,8 @@ TEST(Storage, RestoreFromCheckpointSyncsDirectorySwaps) {
   const auto db_dir = test_dir + "/db";
   const auto checkpoint_dir = test_dir + "/sync_checkpoint";
   std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directories(test_dir, ec);
   ASSERT_FALSE(ec);
   auto cleanup = MakeDBDirCleanup(test_dir);
 

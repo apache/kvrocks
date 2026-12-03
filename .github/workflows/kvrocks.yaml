@@ -343,7 +343,7 @@ jobs:
         if: ${{ matrix.sonarcloud }}
 
       - name: Install Build Wrapper
-        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@59202af334b4ba7b5db01b701b8e79f8b3bef0f4 # v8.5.0
+        uses: SonarSource/sonarqube-scan-action/install-build-wrapper@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         if: ${{ matrix.sonarcloud }}
 
       - name: Build Kvrocks
@@ -526,8 +526,10 @@ jobs:
             image: rockylinux:8
             compiler: gcc
           - name: Rocky Linux 9
-            image: rockylinux:9.3
+            image: rockylinux:9
             compiler: gcc
+            # Work around missing PATH in the Rocky Linux 9.9 image
+            container_options: --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           - name: Debian 12
             image: debian:12
             compiler: gcc
@@ -539,6 +541,7 @@ jobs:
     runs-on: ubuntu-22.04
     container:
       image: ${{ matrix.image }}
+      options: ${{ matrix.container_options }}
       volumes:
         - /usr/local/lib/android:/usr-local-lib-android
         - /usr/share/dotnet:/usr-share-dotnet

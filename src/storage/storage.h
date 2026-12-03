@@ -217,7 +217,7 @@ struct Context;
 
 class Storage {
  public:
-  explicit Storage(Config *config);
+  explicit Storage(Config *config, rocksdb::Env *env = nullptr);
   ~Storage();
 
   void SetWriteOptions(const Config::RocksDB::WriteOptions &config);

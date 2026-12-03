@@ -1096,7 +1096,10 @@ Status ReplicationThread::fetchFile(int sock_fd, evbuffer *evbuf, const std::str
       if (data_len < 0) {
         return {Status::NotOK, "read sst file data error"};
       }
-      tmp_file->Append(rocksdb::Slice(data, data_len));
+      auto s = tmp_file->Append(rocksdb::Slice(data, data_len));
+      if (!s.ok()) {
+        return {Status::NotOK, fmt::format("unable to append sst file data: {}", s.ToString())};
+      }
       // Only calculate crc when the expected crc is not 0
       if (crc != 0) {
         tmp_crc = rocksdb::crc32c::Extend(tmp_crc, data, data_len);

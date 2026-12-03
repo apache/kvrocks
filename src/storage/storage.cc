@@ -76,9 +76,29 @@ const int64_t kIORateLimitMaxMb = 1024000;
 
 using rocksdb::Slice;
 
-Storage::Storage(Config *config)
+namespace {
+
+std::string ParentDir(const std::string &path) {
+  auto pos = path.find_last_of('/');
+  if (pos == std::string::npos) return ".";
+  if (pos == 0) return "/";
+  return path.substr(0, pos);
+}
+
+rocksdb::Status SyncDirectory(rocksdb::Env *env, const std::string &dir) {
+  std::unique_ptr<rocksdb::Directory> directory;
+  auto s = env->NewDirectory(dir, &directory);
+  if (!s.ok()) return s;
+  s = directory->Fsync();
+  auto close_s = directory->Close();
+  return s.ok() ? close_s : s;
+}
+
+}  // namespace
+
+Storage::Storage(Config *config, rocksdb::Env *env)
     : backup_creating_time_secs_(util::GetTimeStamp<std::chrono::seconds>()),
-      env_(rocksdb::Env::Default()),
+      env_(env == nullptr ? rocksdb::Env::Default() : env),
       config_(config),
       lock_mgr_(16),
       db_stats_(std::make_unique<DBStats>()) {
@@ -162,6 +182,7 @@ void Storage::SetBlobDB(rocksdb::ColumnFamilyOptions *cf_options) {
 
 rocksdb::Options Storage::InitRocksDBOptions() {
   rocksdb::Options options;
+  options.env = env_;
   options.create_if_missing = true;
   options.create_missing_column_families = true;
   // options.IncreaseParallelism(2);
@@ -290,6 +311,20 @@ Status Storage::Open(DBOpenMode mode) {
   auto guard = WriteLockGuard();
   db_closing_ = false;
 
+  const auto tmp_dir = config_->db_dir + ".tmp";
+  if (env_->FileExists(tmp_dir).ok() && !env_->FileExists(config_->db_dir).ok()) {
+    auto s = env_->RenameFile(tmp_dir, config_->db_dir);
+    if (!s.ok()) {
+      return {Status::NotOK,
+              fmt::format("Failed to recover database directory '{}'. Error: {}", config_->db_dir, s.ToString())};
+    }
+    s = SyncDirectory(env_, ParentDir(config_->db_dir));
+    if (!s.ok()) {
+      return {Status::NotOK, fmt::format("Failed to sync recovered database directory '{}'. Error: {}", config_->db_dir,
+                                         s.ToString())};
+    }
+  }
+
   bool cache_index_and_filter_blocks = config_->rocks_db.cache_index_and_filter_blocks;
   size_t block_cache_size = config_->rocks_db.block_cache_size * MiB;
   size_t metadata_block_cache_size = config_->rocks_db.metadata_block_cache_size * MiB;
@@ -409,6 +444,14 @@ Status Storage::Open(DBOpenMode mode) {
   }
   INFO("[storage] Success to load the data from disk: {} ms", duration);
 
+  if (env_->FileExists(tmp_dir).ok()) {
+    rocksdb::Options options;
+    options.env = env_;
+    if (auto s = rocksdb::DestroyDB(tmp_dir, options); !s.ok()) {
+      WARN("[storage] Failed to clean old database directory '{}'. Error: {}", tmp_dir, s.ToString());
+    }
+  }
+
   return Status::OK();
 }
 
@@ -500,11 +543,17 @@ Status Storage::RestoreFromBackup() {
 Status Storage::RestoreFromCheckpoint() {
   std::string checkpoint_dir = config_->sync_checkpoint_dir;
   std::string tmp_dir = config_->db_dir + ".tmp";
+  const auto parent_dir = ParentDir(config_->db_dir);
 
   // Clean old backups and checkpoints because server will work on the new db
   PurgeOldBackups(0, 0);
   rocksdb::DestroyDB(config_->checkpoint_dir, rocksdb::Options());
   rocksdb::DestroyDB(tmp_dir, rocksdb::Options());
+
+  if (auto s = SyncDirectory(env_, checkpoint_dir); !s.ok()) {
+    return {Status::NotOK,
+            fmt::format("Failed to sync checkpoint directory '{}'. Error: {}", checkpoint_dir, s.ToString())};
+  }
 
   // Maybe there is no database directory
   auto s = env_->CreateDirIfMissing(config_->db_dir);
@@ -514,7 +563,6 @@ Status Storage::RestoreFromCheckpoint() {
   }
 
   // Rename database directory to tmp, so we can restore if replica fails to load the checkpoint from master.
-  // But only try best effort to make data safe
   s = env_->RenameFile(config_->db_dir, tmp_dir);
   if (!s.ok()) {
     if (auto s1 = Open(); !s1.IsOK()) {
@@ -523,33 +571,52 @@ Status Storage::RestoreFromCheckpoint() {
     return {Status::NotOK, fmt::format("Failed to rename database directory '{}' to '{}'. Error: {}", config_->db_dir,
                                        tmp_dir, s.ToString())};
   }
+  s = SyncDirectory(env_, parent_dir);
+  if (!s.ok()) {
+    env_->RenameFile(tmp_dir, config_->db_dir);
+    SyncDirectory(env_, parent_dir);
+    if (auto s1 = Open(); !s1.IsOK()) {
+      ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
+    }
+    return {Status::NotOK, fmt::format("Failed to sync database directory swap. Error: {}", s.ToString())};
+  }
 
   // Rename checkpoint directory to database directory
   if (s = env_->RenameFile(checkpoint_dir, config_->db_dir); !s.ok()) {
     env_->RenameFile(tmp_dir, config_->db_dir);
+    SyncDirectory(env_, parent_dir);
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
     return {Status::NotOK, fmt::format("Failed to rename checkpoint directory '{}' to '{}'. Error: {}", checkpoint_dir,
                                        config_->db_dir, s.ToString())};
   }
+  s = SyncDirectory(env_, parent_dir);
+  if (!s.ok()) {
+    env_->RenameFile(config_->db_dir, checkpoint_dir);
+    SyncDirectory(env_, parent_dir);
+    env_->RenameFile(tmp_dir, config_->db_dir);
+    SyncDirectory(env_, parent_dir);
+    if (auto s1 = Open(); !s1.IsOK()) {
+      ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
+    }
+    return {Status::NotOK, fmt::format("Failed to sync checkpoint directory swap. Error: {}", s.ToString())};
+  }
 
   // Open the new database, restore if replica fails to open
   auto s2 = Open();
   if (!s2.IsOK()) {
     WARN("[storage] Failed to open master checkpoint. Error: {}", s2.Msg());
-    rocksdb::DestroyDB(config_->db_dir, rocksdb::Options());
+    env_->RenameFile(config_->db_dir, checkpoint_dir);
+    SyncDirectory(env_, parent_dir);
     env_->RenameFile(tmp_dir, config_->db_dir);
+    SyncDirectory(env_, parent_dir);
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
     return {Status::DBOpenErr, "Failed to open master checkpoint. Error: " + s2.Msg()};
   }
 
-  // Destroy the origin database
-  if (s = rocksdb::DestroyDB(tmp_dir, rocksdb::Options()); !s.ok()) {
-    WARN("[storage] Failed to destroy the origin database at '{}'. Error: {}", tmp_dir, s.ToString());
-  }
   return Status::OK();
 }
 
@@ -1378,19 +1445,26 @@ Status Storage::ReplDataManager::ParseMetaAndSave(Storage *storage, rocksdb::Bac
 }
 
 Status MkdirRecursively(rocksdb::Env *env, const std::string &dir) {
-  if (env->CreateDirIfMissing(dir).ok()) return Status::OK();
+  if (env->FileExists(dir).ok()) return Status::OK();
 
-  std::string parent;
-  for (auto pos = dir.find('/', 1); pos != std::string::npos; pos = dir.find('/', pos + 1)) {
-    parent = dir.substr(0, pos);
-    if (auto s = env->CreateDirIfMissing(parent); !s.ok()) {
-      ERROR("[storage] Failed to create directory '{}' recursively. Error: {}", parent, s.ToString());
-      return {Status::NotOK};
-    }
+  auto parent = ParentDir(dir);
+  if (parent != dir) {
+    auto s = MkdirRecursively(env, parent);
+    if (!s.IsOK()) return s;
   }
 
-  if (env->CreateDirIfMissing(dir).ok()) return Status::OK();
+  auto s = env->CreateDir(dir);
+  if (s.ok()) {
+    if (auto sync_s = SyncDirectory(env, parent); !sync_s.ok()) {
+      ERROR("[storage] Failed to sync directory '{}'. Error: {}", parent, sync_s.ToString());
+      return {Status::NotOK};
+    }
+    return Status::OK();
+  }
 
+  if (env->FileExists(dir).ok()) return Status::OK();
+
+  ERROR("[storage] Failed to create directory '{}'. Error: {}", dir, s.ToString());
   return {Status::NotOK};
 }
 
@@ -1432,9 +1506,19 @@ Status Storage::ReplDataManager::SwapTmpFile(Storage *storage, const std::string
   std::string tmp_file = dir + "/" + repl_file + ".tmp";
   std::string orig_file = dir + "/" + repl_file;
 
-  auto s = storage->env_->RenameFile(tmp_file, orig_file);
+  auto s = storage->env_->SyncFile(tmp_file, rocksdb::EnvOptions(), true);
+  if (!s.ok()) {
+    return {Status::NotOK, fmt::format("unable to sync '{}'. Error: {}", tmp_file, s.ToString())};
+  }
+
+  s = storage->env_->RenameFile(tmp_file, orig_file);
   if (!s.ok()) {
     return {Status::NotOK, fmt::format("unable to rename '{}' to '{}'. Error: {}", tmp_file, orig_file, s.ToString())};
+  }
+
+  s = SyncDirectory(storage->env_, ParentDir(orig_file));
+  if (!s.ok()) {
+    return {Status::NotOK, fmt::format("unable to sync directory for '{}'. Error: {}", orig_file, s.ToString())};
   }
 
   return Status::OK();

@@ -309,3 +309,36 @@ func TestSearchNumeric(t *testing.T) {
 		require.Equal(t, "testidx_dbl_max:k1", res.Val().([]interface{})[1])
 	})
 }
+
+func TestSearchTopNDescending(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+	ctx := context.Background()
+
+	require.NoError(t, rdb.HSet(ctx, "rank:a", "n", 1).Err())
+	require.NoError(t, rdb.HSet(ctx, "rank:b", "n", 2).Err())
+	require.NoError(t, rdb.HSet(ctx, "rank:c", "n", 3).Err())
+	require.NoError(t, rdb.HSet(ctx, "rank:missing", "other", "value").Err())
+	require.NoError(t, rdb.Do(ctx, "FT.CREATE", "rank", "ON", "HASH", "PREFIX", 1, "rank:",
+		"SCHEMA", "n", "NUMERIC", "NOINDEX").Err())
+
+	for _, tc := range []struct {
+		direction string
+		offset    int
+		key       string
+	}{
+		{"DESC", 0, "rank:c"},
+		{"DESC", 1, "rank:b"},
+		{"DESC", 3, "rank:missing"},
+		{"ASC", 0, "rank:a"},
+		{"ASC", 3, "rank:missing"},
+	} {
+		hits, err := rdb.Do(ctx, "FT.SEARCH", "rank", "*", "SORTBY", "n", tc.direction, "LIMIT", tc.offset, 1).Slice()
+		require.NoError(t, err)
+		require.Len(t, hits, 3)
+		require.Equal(t, int64(1), hits[0])
+		require.Equal(t, tc.key, hits[1])
+	}
+}

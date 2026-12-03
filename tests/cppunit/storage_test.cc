@@ -65,8 +65,32 @@ class TrackingEnv : public rocksdb::EnvWrapper {
     return target()->SyncFile(fname, options, use_fsync);
   }
 
+  rocksdb::Status FileExists(const std::string &fname) override {
+    bool fail = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = std::find(file_exists_to_fail_.begin(), file_exists_to_fail_.end(), fname);
+      if (it != file_exists_to_fail_.end()) {
+        file_exists_to_fail_.erase(it);
+        fail = true;
+      }
+    }
+    if (fail) return rocksdb::Status::IOError("injected FileExists failure");
+    return target()->FileExists(fname);
+  }
+
   rocksdb::Status RenameFile(const std::string &src, const std::string &target) override {
+    bool fail = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = std::find(renames_to_fail_.begin(), renames_to_fail_.end(), std::make_pair(src, target));
+      if (it != renames_to_fail_.end()) {
+        renames_to_fail_.erase(it);
+        fail = true;
+      }
+    }
     Record("rename:" + src + "->" + target);
+    if (fail) return rocksdb::Status::IOError("injected RenameFile failure");
     return target()->RenameFile(src, target);
   }
 
@@ -93,9 +117,21 @@ class TrackingEnv : public rocksdb::EnvWrapper {
     events_.clear();
   }
 
+  void FailFileExists(const std::string &path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    file_exists_to_fail_.push_back(path);
+  }
+
+  void FailRename(const std::string &src, const std::string &target) {
+    std::lock_guard<std::mutex> lock(mu_);
+    renames_to_fail_.emplace_back(src, target);
+  }
+
  private:
   std::mutex mu_;
   std::vector<std::string> events_;
+  std::vector<std::string> file_exists_to_fail_;
+  std::vector<std::pair<std::string, std::string>> renames_to_fail_;
 };
 
 rocksdb::Status TrackingDirectory::Fsync() {
@@ -520,7 +556,7 @@ TEST(Storage, OpenRecoversInterruptedCheckpointSwap) {
   }
 }
 
-TEST(Storage, OpenCleansOldDatabaseAfterCheckpointSwap) {
+TEST(Storage, OpenPreservesOldDatabaseAfterCheckpointSwap) {
   std::error_code ec;
   const std::string test_dir = "test_cleanup_checkpoint_swap";
   const auto db_dir = test_dir + "/db";
@@ -571,8 +607,116 @@ TEST(Storage, OpenCleansOldDatabaseAfterCheckpointSwap) {
     std::string value;
     ASSERT_TRUE(storage.GetDB()->Get(rocksdb::ReadOptions(), "key", &value).ok());
     EXPECT_EQ("new", value);
-    EXPECT_FALSE(std::filesystem::exists(db_dir + ".tmp"));
+    EXPECT_TRUE(std::filesystem::exists(db_dir + ".tmp"));
   }
+}
+
+TEST(Storage, OpenRejectsFileExistsErrors) {
+  std::error_code ec;
+  const std::string test_dir = "test_recover_checkpoint_file_exists_error";
+  const auto db_dir = test_dir + "/db";
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  Config config;
+  config.db_dir = db_dir;
+  config.slot_id_encoded = false;
+
+  {
+    engine::Storage storage(&config);
+    auto s = storage.Open();
+    ASSERT_TRUE(s.IsOK()) << s.Msg();
+    auto ctx = engine::Context(&storage);
+    rocksdb::WriteBatch batch;
+    batch.Put("key", "old");
+    ASSERT_TRUE(storage.Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+  }
+
+  std::filesystem::rename(db_dir, db_dir + ".tmp", ec);
+  ASSERT_FALSE(ec);
+
+  TrackingEnv env;
+  engine::Storage storage(&config, &env);
+  env.FailFileExists(db_dir);
+  auto s = storage.Open();
+  ASSERT_FALSE(s.IsOK());
+  EXPECT_FALSE(std::filesystem::exists(db_dir));
+  EXPECT_TRUE(std::filesystem::exists(db_dir + ".tmp"));
+
+  s = storage.Open();
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  std::string value;
+  ASSERT_TRUE(storage.GetDB()->Get(rocksdb::ReadOptions(), "key", &value).ok());
+  EXPECT_EQ("old", value);
+  EXPECT_FALSE(std::filesystem::exists(db_dir + ".tmp"));
+
+  storage.CloseDB();
+  env.FailFileExists(db_dir + ".tmp");
+  s = storage.Open();
+  ASSERT_FALSE(s.IsOK());
+  EXPECT_TRUE(std::filesystem::exists(db_dir));
+
+  s = storage.Open();
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+}
+
+TEST(Storage, RestoreFromCheckpointKeepsOldDatabaseWhenRollbackFails) {
+  std::error_code ec;
+  const std::string test_dir = "test_restore_checkpoint_rollback_failure";
+  const auto db_dir = test_dir + "/db";
+  const auto checkpoint_dir = test_dir + "/sync_checkpoint";
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  Config config;
+  config.db_dir = db_dir;
+  config.sync_checkpoint_dir = checkpoint_dir;
+  config.backup_dir = test_dir + "/backup";
+  config.checkpoint_dir = test_dir + "/checkpoint";
+  config.slot_id_encoded = false;
+
+  TrackingEnv env;
+  engine::Storage storage(&config, &env);
+  auto s = storage.Open();
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  {
+    auto ctx = engine::Context(&storage);
+    rocksdb::WriteBatch batch;
+    batch.Put("key", "old");
+    ASSERT_TRUE(storage.Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+  }
+
+  Config checkpoint_config;
+  checkpoint_config.db_dir = checkpoint_dir;
+  checkpoint_config.slot_id_encoded = false;
+  {
+    engine::Storage checkpoint_storage(&checkpoint_config, &env);
+    auto checkpoint_s = checkpoint_storage.Open();
+    ASSERT_TRUE(checkpoint_s.IsOK()) << checkpoint_s.Msg();
+    auto ctx = engine::Context(&checkpoint_storage);
+    rocksdb::WriteBatch batch;
+    batch.Put("key", "new");
+    ASSERT_TRUE(checkpoint_storage.Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+  }
+
+  storage.CloseDB();
+  env.FailRename(checkpoint_dir, db_dir);
+  env.FailRename(db_dir + ".tmp", db_dir);
+  s = storage.RestoreFromCheckpoint();
+  ASSERT_FALSE(s.IsOK());
+  EXPECT_FALSE(std::filesystem::exists(db_dir));
+  EXPECT_TRUE(std::filesystem::exists(db_dir + ".tmp"));
+  EXPECT_TRUE(std::filesystem::exists(checkpoint_dir));
+
+  engine::Storage recovered_storage(&config, &env);
+  auto recovered_s = recovered_storage.Open();
+  ASSERT_TRUE(recovered_s.IsOK()) << recovered_s.Msg();
+  std::string value;
+  ASSERT_TRUE(recovered_storage.GetDB()->Get(rocksdb::ReadOptions(), "key", &value).ok());
+  EXPECT_EQ("old", value);
+  EXPECT_FALSE(std::filesystem::exists(db_dir + ".tmp"));
 }
 
 TEST(Storage, RestoreFromCheckpointSyncsDirectorySwaps) {

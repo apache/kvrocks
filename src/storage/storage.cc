@@ -312,7 +312,17 @@ Status Storage::Open(DBOpenMode mode) {
   db_closing_ = false;
 
   const auto tmp_dir = config_->db_dir + ".tmp";
-  if (env_->FileExists(tmp_dir).ok() && !env_->FileExists(config_->db_dir).ok()) {
+  auto db_status = env_->FileExists(config_->db_dir);
+  if (!db_status.ok() && !db_status.IsNotFound()) {
+    return {Status::NotOK,
+            fmt::format("Failed to check database directory '{}'. Error: {}", config_->db_dir, db_status.ToString())};
+  }
+  auto tmp_status = env_->FileExists(tmp_dir);
+  if (!tmp_status.ok() && !tmp_status.IsNotFound()) {
+    return {Status::NotOK, fmt::format("Failed to check temporary database directory '{}'. Error: {}", tmp_dir,
+                                       tmp_status.ToString())};
+  }
+  if (tmp_status.ok() && db_status.IsNotFound()) {
     auto s = env_->RenameFile(tmp_dir, config_->db_dir);
     if (!s.ok()) {
       return {Status::NotOK,
@@ -444,14 +454,6 @@ Status Storage::Open(DBOpenMode mode) {
   }
   INFO("[storage] Success to load the data from disk: {} ms", duration);
 
-  if (env_->FileExists(tmp_dir).ok()) {
-    rocksdb::Options options;
-    options.env = env_;
-    if (auto s = rocksdb::DestroyDB(tmp_dir, options); !s.ok()) {
-      WARN("[storage] Failed to clean old database directory '{}'. Error: {}", tmp_dir, s.ToString());
-    }
-  }
-
   return Status::OK();
 }
 
@@ -573,8 +575,13 @@ Status Storage::RestoreFromCheckpoint() {
   }
   s = SyncDirectory(env_, parent_dir);
   if (!s.ok()) {
-    env_->RenameFile(tmp_dir, config_->db_dir);
-    SyncDirectory(env_, parent_dir);
+    auto rollback_s = env_->RenameFile(tmp_dir, config_->db_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (!rollback_s.ok()) {
+      return {Status::NotOK,
+              fmt::format("Failed to sync database directory swap. Error: {}; failed to roll back. Error: {}",
+                          s.ToString(), rollback_s.ToString())};
+    }
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
@@ -583,8 +590,14 @@ Status Storage::RestoreFromCheckpoint() {
 
   // Rename checkpoint directory to database directory
   if (s = env_->RenameFile(checkpoint_dir, config_->db_dir); !s.ok()) {
-    env_->RenameFile(tmp_dir, config_->db_dir);
-    SyncDirectory(env_, parent_dir);
+    auto rollback_s = env_->RenameFile(tmp_dir, config_->db_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (!rollback_s.ok()) {
+      return {
+          Status::NotOK,
+          fmt::format("Failed to rename checkpoint directory '{}' to '{}'. Error: {}; failed to roll back. Error: {}",
+                      checkpoint_dir, config_->db_dir, s.ToString(), rollback_s.ToString())};
+    }
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
@@ -593,10 +606,15 @@ Status Storage::RestoreFromCheckpoint() {
   }
   s = SyncDirectory(env_, parent_dir);
   if (!s.ok()) {
-    env_->RenameFile(config_->db_dir, checkpoint_dir);
-    SyncDirectory(env_, parent_dir);
-    env_->RenameFile(tmp_dir, config_->db_dir);
-    SyncDirectory(env_, parent_dir);
+    auto rollback_s = env_->RenameFile(config_->db_dir, checkpoint_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (rollback_s.ok()) rollback_s = env_->RenameFile(tmp_dir, config_->db_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (!rollback_s.ok()) {
+      return {Status::NotOK,
+              fmt::format("Failed to sync checkpoint directory swap. Error: {}; failed to roll back. Error: {}",
+                          s.ToString(), rollback_s.ToString())};
+    }
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
@@ -607,14 +625,26 @@ Status Storage::RestoreFromCheckpoint() {
   auto s2 = Open();
   if (!s2.IsOK()) {
     WARN("[storage] Failed to open master checkpoint. Error: {}", s2.Msg());
-    env_->RenameFile(config_->db_dir, checkpoint_dir);
-    SyncDirectory(env_, parent_dir);
-    env_->RenameFile(tmp_dir, config_->db_dir);
-    SyncDirectory(env_, parent_dir);
+    auto rollback_s = env_->RenameFile(config_->db_dir, checkpoint_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (rollback_s.ok()) rollback_s = env_->RenameFile(tmp_dir, config_->db_dir);
+    if (rollback_s.ok()) rollback_s = SyncDirectory(env_, parent_dir);
+    if (!rollback_s.ok()) {
+      return {Status::DBOpenErr,
+              fmt::format("Failed to open master checkpoint. Error: {}; failed to roll back. Error: {}", s2.Msg(),
+                          rollback_s.ToString())};
+    }
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }
     return {Status::DBOpenErr, "Failed to open master checkpoint. Error: " + s2.Msg()};
+  }
+
+  // Only remove the old database after the restored database has opened successfully.
+  rocksdb::Options cleanup_options;
+  cleanup_options.env = env_;
+  if (auto cleanup_s = rocksdb::DestroyDB(tmp_dir, cleanup_options); !cleanup_s.ok()) {
+    WARN("[storage] Failed to destroy the origin database at '{}'. Error: {}", tmp_dir, cleanup_s.ToString());
   }
 
   return Status::OK();

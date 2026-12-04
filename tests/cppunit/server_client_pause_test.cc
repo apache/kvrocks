@@ -18,10 +18,17 @@
  *
  */
 
+#include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <deque>
+#include <future>
 #include <memory>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "commands/commander.h"
 #include "common/time_util.h"
@@ -29,6 +36,7 @@
 #include "server/server.h"
 #include "server/worker.h"
 #include "test_base.h"
+#include "types/redis_string.h"
 
 class ServerClientPauseTest : public TestBase {
  protected:
@@ -220,4 +228,198 @@ TEST_F(ServerClientPauseTest, ParseUnpauseBasic) {
 TEST_F(ServerClientPauseTest, ParseUnpauseTooManyArgs) {
   auto s = ParseClientCommand({"client", "unpause", "extra"});
   EXPECT_EQ(s.GetCode(), Status::RedisParseErr) << "Expected RedisParseErr for extra argument to unpause";
+}
+
+namespace {
+std::string ReadPeerWireReplies(event_base *base, bufferevent *peer_bev) {
+  bufferevent_enable(peer_bev, EV_READ);
+  event_base_loop(base, EVLOOP_NONBLOCK);
+  evbuffer *in_buf = bufferevent_get_input(peer_bev);
+  const size_t in_len = evbuffer_get_length(in_buf);
+  std::string out(in_len, '\0');
+  if (in_len > 0) {
+    bufferevent_read(peer_bev, out.data(), in_len);
+  }
+  return out;
+}
+
+void EnqueueMultiCommands(redis::Connection *conn, event_base *base, bufferevent *peer_bev,
+                          const std::vector<redis::CommandTokens> &cmds) {
+  conn->ResetMultiExec();
+  conn->BecomeAdmin();
+  conn->SetNamespace(kDefaultNamespace);
+  bufferevent_enable(peer_bev, EV_READ);
+  (void)ReadPeerWireReplies(base, peer_bev);
+
+  std::deque<redis::CommandTokens> to_process = {{"MULTI"}};
+  for (const auto &cmd : cmds) {
+    to_process.push_back(cmd);
+  }
+  (void)conn->ExecuteCommands(&to_process);
+  ASSERT_TRUE(to_process.empty());
+
+  std::string expected = "+OK\r\n";
+  for (size_t i = 0; i < cmds.size(); ++i) {
+    expected += "+QUEUED\r\n";
+  }
+  ASSERT_EQ(ReadPeerWireReplies(base, peer_bev), expected);
+}
+}  // namespace
+
+TEST_F(ServerClientPauseTest, ReadOnlyAndUnqueuedExecPassInWriteMode) {
+  redis::CommandTable::Reset();
+  constexpr uint64_t exec_flags = redis::kCmdExclusive | redis::kCmdBypassMulti | redis::kCmdSlow;
+
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_TRUE(commandPassesThrough("exec", exec_flags));
+  server_->UnpauseConns();
+
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1],
+                       {
+                           {"GET", "k1"},
+                           {"SCRIPT", "EXISTS", "0123456789abcdef0123456789abcdef01234567"},
+                           {"HLEN", "h1"},
+                           {"EVAL_RO", "return 1", "0"},
+                           {"CLIENT", "GETNAME"},
+                       });
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_TRUE(commandPassesThrough("exec", exec_flags));
+
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kAll);
+  EXPECT_FALSE(commandPassesThrough("exec", exec_flags));
+  server_->UnpauseConns();
+
+  // Discarding a write transaction clears the queued write flag on the same connection.
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"SET", "k1", "v1"}});
+  std::deque<redis::CommandTokens> discard_and_requeue = {{"DISCARD"}, {"MULTI"}, {"GET", "k1"}};
+  (void)conn_->ExecuteCommands(&discard_and_requeue);
+  ASSERT_TRUE(discard_and_requeue.empty());
+  ASSERT_EQ(ReadPeerWireReplies(base_, bev_pair_[1]), "+OK\r\n+OK\r\n+QUEUED\r\n");
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_TRUE(commandPassesThrough("exec", exec_flags));
+
+  conn_->ResetMultiExec();
+  server_->UnpauseConns();
+}
+
+TEST_F(ServerClientPauseTest, WriteAndDynamicMultiExecBlockedInWriteMode) {
+  redis::CommandTable::Reset();
+  constexpr uint64_t exec_flags = redis::kCmdExclusive | redis::kCmdBypassMulti | redis::kCmdSlow;
+
+  const std::vector<redis::CommandTokens> blocked_cases = {
+      {"SET", "k1", "v1"},       {"SCRIPT", "LOAD", "return 1"}, {"HLEN", "h1", "REPAIR"},
+      {"EVAL", "return 1", "0"}, {"PUBLISH", "ch", "msg"},       {"PFCOUNT", "hll"},
+  };
+  for (const auto &tokens : blocked_cases) {
+    server_->UnpauseConns();
+    EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {tokens, {"GET", "k0"}});
+    server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+    EXPECT_FALSE(commandPassesThrough("exec", exec_flags)) << tokens.front();
+    EXPECT_FALSE(commandPassesThrough("EXEC", exec_flags)) << tokens.front();
+  }
+
+  server_->UnpauseConns();
+  auto *cmd_table = redis::CommandTable::Get();
+  (*cmd_table)["mypublish"] = (*cmd_table)["publish"];
+  cmd_table->erase("publish");
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"MYPUBLISH", "ch", "msg"}});
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_FALSE(commandPassesThrough("exec", exec_flags));
+  redis::CommandTable::Reset();
+
+  auto *cfg = storage_->GetConfig();
+  const auto orig_encoding = cfg->hash_encoding_mode;
+  const auto orig_len_mode = cfg->hash_length_mode;
+  cfg->hash_encoding_mode = HashSubkeyEncodingMode::kFieldExpiration;
+  cfg->hash_length_mode = HashLengthMode::kAccurate;
+  server_->UnpauseConns();
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"HLEN", "h1"}});
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_FALSE(commandPassesThrough("exec", exec_flags));
+
+  cfg->hash_length_mode = HashLengthMode::kApproximate;
+  server_->UnpauseConns();
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"HLEN", "h1"}});
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_TRUE(commandPassesThrough("exec", exec_flags));
+
+  cfg->hash_encoding_mode = orig_encoding;
+  cfg->hash_length_mode = orig_len_mode;
+
+  // A write command suspended during MULTI enqueue is queued once after UNPAUSE and marks the transaction as write.
+  server_->UnpauseConns();
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"GET", "k0"}});
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  std::deque<redis::CommandTokens> deferred_set = {{"SET", "k_def", "v1"}};
+  (void)conn_->ExecuteCommands(&deferred_set);
+  EXPECT_EQ(ReadPeerWireReplies(base_, bev_pair_[1]), "");
+  EXPECT_TRUE(conn_->IsPaused());
+  EXPECT_TRUE(conn_->IsFlagEnabled(redis::Connection::kMultiExec));
+  EXPECT_FALSE(conn_->IsMultiError());
+  EXPECT_EQ(conn_->GetMultiExecCommands()->size(), 1U);
+  ASSERT_EQ(deferred_set.size(), 1U);
+
+  server_->RemovePausedConn(conn_.get());
+  server_->UnpauseConns();
+  conn_->Unpause();
+  (void)conn_->ExecuteCommands(&deferred_set);
+  EXPECT_TRUE(deferred_set.empty());
+  EXPECT_EQ(ReadPeerWireReplies(base_, bev_pair_[1]), "+QUEUED\r\n");
+  EXPECT_EQ(conn_->GetMultiExecCommands()->size(), 2U);
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  EXPECT_FALSE(commandPassesThrough("exec", exec_flags));
+  conn_->ResetMultiExec();
+
+  // In-flight EXEC connections finish atomically without mid-transaction suspension.
+  conn_->SetInExec();
+  EXPECT_TRUE(commandPassesThrough("set", redis::kCmdWrite));
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kAll);
+  EXPECT_TRUE(commandPassesThrough("get", redis::kCmdReadOnly));
+  conn_->ResetMultiExec();
+  EXPECT_FALSE(commandPassesThrough("set", redis::kCmdWrite));
+  server_->UnpauseConns();
+}
+
+TEST_F(ServerClientPauseTest, ExecWaitingOnExclusivityHonorsConcurrentWritePause) {
+  redis::CommandTable::Reset();
+  EnqueueMultiCommands(conn_.get(), base_, bev_pair_[1], {{"SET", "race_pause_k", "v1"}});
+
+  std::deque<redis::CommandTokens> to_process = {{"EXEC"}};
+  auto shared_guard = server_->WorkConcurrencyGuard();
+
+  std::promise<void> started_promise;
+  auto started_future = started_promise.get_future();
+  std::thread exec_worker([&] {
+    started_promise.set_value();
+    (void)conn_->ExecuteCommands(&to_process);
+  });
+
+  started_future.wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  server_->PauseConns(util::GetTimeStampMS() + 60000, PauseMode::kWrite);
+  shared_guard.unlock();
+  exec_worker.join();
+
+  EXPECT_EQ(ReadPeerWireReplies(base_, bev_pair_[1]), "");
+  EXPECT_TRUE(conn_->IsFlagEnabled(redis::Connection::kMultiExec));
+  EXPECT_TRUE(conn_->IsPaused());
+  ASSERT_EQ(to_process.size(), 1U);
+  EXPECT_EQ(to_process.front(), redis::CommandTokens({"EXEC"}));
+
+  redis::String string_db(storage_.get(), kDefaultNamespace);
+  engine::Context pre_ctx(storage_.get());
+  std::string got_val;
+  EXPECT_TRUE(string_db.Get(pre_ctx, "race_pause_k", &got_val).IsNotFound());
+
+  server_->RemovePausedConn(conn_.get());
+  server_->UnpauseConns();
+  conn_->Unpause();
+  (void)conn_->ExecuteCommands(&to_process);
+  EXPECT_TRUE(to_process.empty());
+  EXPECT_EQ(ReadPeerWireReplies(base_, bev_pair_[1]), "*1\r\n+OK\r\n");
+
+  engine::Context post_ctx(storage_.get());
+  ASSERT_TRUE(string_db.Get(post_ctx, "race_pause_k", &got_val).ok());
+  EXPECT_EQ(got_val, "v1");
 }

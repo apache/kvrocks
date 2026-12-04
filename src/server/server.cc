@@ -1033,8 +1033,19 @@ const std::unordered_set<std::string> kWriteModeSpecialCmds = {
 };
 }  // namespace
 
+bool Server::ShouldPauseCmdInWriteMode(const std::string &cmd_name, uint64_t cmd_flags) {
+  if (util::EqualICase(cmd_name, "client")) {
+    return false;
+  }
+  return (cmd_flags & redis::kCmdWrite) != 0 || kWriteModeSpecialCmds.count(util::ToLower(cmd_name)) > 0;
+}
+
 bool Server::PauseConnIfNeeded(redis::Connection *conn, const std::string &cmd_name, uint64_t cmd_flags) {
   if (conn_pause_end_time_.load() == 0) {
+    return false;
+  }
+  // Once EXEC has started (BeginTxn), execute the queued transaction atomically without mid-EXEC suspension.
+  if (conn->IsInExec()) {
     return false;
   }
   if (conn->GetClientType() & kTypeSlave) {
@@ -1056,11 +1067,9 @@ bool Server::PauseConnIfNeeded(redis::Connection *conn, const std::string &cmd_n
   if (mode == PauseMode::kAll) {
     should_pause = true;
   } else if (mode == PauseMode::kWrite) {
-    if (cmd_flags & redis::kCmdWrite) {
-      should_pause = true;
-    } else {
-      should_pause = kWriteModeSpecialCmds.count(cmd_name) > 0;
-    }
+    should_pause = ShouldPauseCmdInWriteMode(cmd_name, cmd_flags) ||
+                   (util::EqualICase(cmd_name, "exec") && conn->IsFlagEnabled(redis::Connection::kMultiExec) &&
+                    conn->HasMultiWriteCmd());
   }
   if (!should_pause) {
     return false;

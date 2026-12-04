@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <string>
 
 #include "db_util.h"
@@ -63,14 +64,14 @@ struct HnswVectorFieldRangeScanExecutor : ExecutorNode {
     }
 
     auto effective_range = scan->range * (1 + field_metadata.epsilon);
-    if (row_keys_iter == row_keys.end() || row_keys_iter->first > abs(effective_range) ||
-        row_keys_iter->first < -abs(effective_range)) {
+    if (row_keys_iter == row_keys.end() || row_keys_iter->first > std::abs(effective_range) ||
+        row_keys_iter->first < -std::abs(effective_range)) {
       row_keys = GET_OR_RET(hnsw_index.ExpandSearchScope(ctx->db_ctx, scan->vector, std::move(row_keys), visited));
       if (row_keys.empty()) return end;
       row_keys_iter = row_keys.begin();
     }
 
-    if (row_keys_iter->first > abs(effective_range) || row_keys_iter->first < -abs(effective_range)) {
+    if (row_keys_iter->first > std::abs(effective_range) || row_keys_iter->first < -std::abs(effective_range)) {
       return end;
     }
 

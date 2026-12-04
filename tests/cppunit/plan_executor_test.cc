@@ -517,6 +517,19 @@ TEST_F(PlanExecutorTestC, HnswVectorFieldScans) {
   }
 
   {
+    std::vector<double> query_vector = {10.25, 11, 12};
+    auto op =
+        std::make_unique<HnswVectorFieldRangeScan>(std::make_unique<FieldRef>("f4", FieldI("f4")), query_vector, 0.5);
+
+    auto ctx = ExecutorContext(op.get(), storage_.get());
+    auto result = ctx.Next();
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(std::holds_alternative<ExecutorNode::RowType>(*result));
+    ASSERT_EQ(std::get<ExecutorNode::RowType>(*result).key, "test2:d");
+    ASSERT_EQ(ctx.Next().GetValue(), exe_end);
+  }
+
+  {
     std::vector<double> query_vector = {11, 12, 13};
     auto op =
         std::make_unique<HnswVectorFieldRangeScan>(std::make_unique<FieldRef>("f4", FieldI("f4")), query_vector, 25);

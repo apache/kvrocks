@@ -277,7 +277,7 @@ class CommandCFInsert : public Commander {
     auto s = cuckoo_db.Insert(ctx, args_[1], items_, insert_options_, rets);
 
     if (!s.ok()) {
-      return {Status::RedisExecErr, s.ToString()};
+      return CuckooFilterCommandStatus(s);
     }
 
     *output = redis::MultiLen(items_.size());
@@ -352,7 +352,7 @@ class CommandCFInfo : public Commander {
       return {Status::RedisExecErr, "Not found"};
     }
     if (!s.ok()) {
-      return {Status::RedisExecErr, s.ToString()};
+      return CuckooFilterCommandStatus(s);
     }
     switch (type_) {
       case CuckooInfoType::kAll:

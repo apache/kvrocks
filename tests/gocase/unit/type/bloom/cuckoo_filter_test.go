@@ -366,7 +366,7 @@ func TestCuckooFilter(t *testing.T) {
 		key := "test_cf_info_wrong_type"
 		require.NoError(t, rdb.Del(ctx, key).Err())
 		require.NoError(t, rdb.Set(ctx, key, "value", 0).Err())
-		require.ErrorContains(t, rdb.Do(ctx, "cf.info", key).Err(), "WRONGTYPE")
+		requireWrongType(t, rdb.Do(ctx, "cf.info", key).Err())
 	})
 
 	t.Run("Info invalid argument", func(t *testing.T) {
@@ -790,8 +790,8 @@ func TestCuckooFilterInsert(t *testing.T) {
 	t.Run("Insert preserves wrong-type values", func(t *testing.T) {
 		key := "insert_wrongtype"
 		require.NoError(t, rdb.Set(ctx, key, "value", 0).Err())
-		require.ErrorContains(t, rdb.Do(ctx, "cf.insert", key, "ITEMS", "item").Err(), "WRONGTYPE")
-		require.ErrorContains(t, rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item").Err(), "WRONGTYPE")
+		requireWrongType(t, rdb.Do(ctx, "cf.insert", key, "ITEMS", "item").Err())
+		requireWrongType(t, rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item").Err())
 		value, err := rdb.Get(ctx, key).Result()
 		require.NoError(t, err)
 		require.Equal(t, "value", value)

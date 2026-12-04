@@ -98,16 +98,12 @@ rocksdb::Status WriteBatchExtractor::PutCF(uint32_t column_family_id, const Slic
         }
       }
     } else if (metadata.expire > 0) {
+      // Only an explicit expiration batch replays a TTL command. Other log arguments, such as the
+      // string tags bloom and cuckoo filter writes record, carry no expiration to replay.
       auto args = log_data_.GetArguments();
       if (args->size() > 0) {
         auto parse_result = ParseInt<int>((*args)[0], 10);
-        if (!parse_result) {
-          return rocksdb::Status::InvalidArgument(
-              fmt::format("failed to parse Redis command from log data: {}", parse_result.Msg()));
-        }
-
-        auto cmd = static_cast<RedisCommand>(*parse_result);
-        if (cmd == kRedisCmdExpire) {
+        if (parse_result && static_cast<RedisCommand>(*parse_result) == kRedisCmdExpire) {
           command_args = {"PEXPIREAT", user_key, std::to_string(metadata.expire)};
           resp_commands_[ns].emplace_back(redis::ArrayOfBulkStrings(command_args));
         }

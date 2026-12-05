@@ -1,0 +1,97 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+{{- $managed := list "bind" "port" "dir" "pidfile" "daemonize" "requirepass" "masterauth" "slaveof" "replicaof" }}
+{{- range $key, $_ := .Values.config }}
+{{- if or (has (lower $key) $managed) (hasPrefix "namespace." (lower $key)) }}
+{{- fail (printf "config.%s is managed by the chart and cannot be set in values" $key) }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kvrocks.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvrocks.labels" . | nindent 4 }}
+data:
+  kvrocks.conf: |
+    bind 0.0.0.0
+    port {{ .Values.port }}
+    dir /var/lib/kvrocks
+    pidfile /var/run/kvrocks/kvrocks.pid
+    daemonize no
+    {{- range $key, $value := .Values.config }}
+    {{ $key }} {{ include "kvrocks.configValue" $value }}
+    {{- end }}
+    {{- with .Values.extraConfig }}
+    {{- . | nindent 4 }}
+    {{- end }}
+  # Builds a writable kvrocks.conf on the data volume. Kvrocks rewrites its
+  # config file at runtime (CONFIG REWRITE, namespace changes), so it cannot be
+  # mounted read-only from the ConfigMap. Namespaces written by the server are
+  # carried over so they survive restarts and upgrades.
+  prepare-config.sh: |
+    #!/bin/sh
+    set -eu
+    conf=/var/lib/kvrocks/kvrocks.conf
+    tmp="$conf.tmp"
+    cat /etc/kvrocks/kvrocks.conf > "$tmp"
+    if [ -f "$conf" ] && grep -qE '^[[:space:]]*namespace\.' "$conf"; then
+      if [ -z "${KVROCKS_PASSWORD:-}" ]; then
+        echo "error: $conf contains namespaces, which require a password. Set auth.enabled=true." >&2
+        exit 1
+      fi
+      grep -E '^[[:space:]]*namespace\.' "$conf" >> "$tmp"
+    fi
+    case "${KVROCKS_PASSWORD:-}" in
+      *"
+    "*)
+        echo "error: the password must not contain newlines" >&2
+        exit 1
+        ;;
+    esac
+    if [ -n "${KVROCKS_PASSWORD:-}" ]; then
+      escaped=$(printf '%s' "$KVROCKS_PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+      printf 'requirepass "%s"\nmasterauth "%s"\n' "$escaped" "$escaped" >> "$tmp"
+    fi
+    {{- if .Values.replication.enabled }}
+    ordinal="${POD_NAME##*-}"
+    if [ "$ordinal" != "0" ]; then
+      echo "slaveof {{ include "kvrocks.masterHost" . }} {{ .Values.port }}" >> "$tmp"
+    fi
+    {{- end }}
+    chmod 600 "$tmp"
+    mv "$tmp" "$conf"
+  # With "ready" the server must answer PONG. Otherwise any reply counts as
+  # alive, including errors such as NOAUTH or LOADING.
+  ping.sh: |
+    #!/bin/sh
+    # The image sets MALLOC_CONF for the server; redis-cli warns about it on stderr.
+    unset MALLOC_CONF
+    if [ -n "${KVROCKS_PASSWORD:-}" ]; then
+      export REDISCLI_AUTH="$KVROCKS_PASSWORD"
+    fi
+    reply=$(timeout "${PING_TIMEOUT:-5}" redis-cli -h 127.0.0.1 -p {{ .Values.port }} ping 2>&1)
+    if [ "${1:-}" = "ready" ]; then
+      [ "$reply" = "PONG" ]
+      exit
+    fi
+    case "$reply" in
+      PONG | *LOADING* | *NOAUTH* | *MASTERDOWN*) exit 0 ;;
+      *) exit 1 ;;
+    esac

@@ -25,5 +25,7 @@ docs:
   - 'licenses/**'
   - '.asf.yaml'
   - '.github/config/changes.yml'
+  - 'charts/**'
+  - '.github/workflows/helm.yaml'
   - '.gitignore'
   - 'NOTICE'

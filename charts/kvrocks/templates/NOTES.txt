@@ -1,0 +1,47 @@
+{{/*
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+*/}}
+Apache Kvrocks {{ .Values.image.tag | default .Chart.AppVersion }} is being deployed.
+
+Kvrocks is reachable inside the cluster at:
+
+  {{ include "kvrocks.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+{{- if .Values.replication.enabled }}
+
+Replication is enabled: {{ include "kvrocks.fullname" . }}-0 is the master and receives all writes
+through the Service above. {{ .Values.replication.replicas }} replica(s) follow it.
+{{- if .Values.readService.enabled }}
+Read-only traffic can be spread across all pods via:
+
+  {{ include "kvrocks.fullname" . }}-read.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+{{- end }}
+
+There is no automatic failover. If the master pod is lost, writes fail until it is back.
+{{- end }}
+
+To connect from your machine:
+
+  kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "kvrocks.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+{{- if .Values.auth.enabled }}
+  export REDISCLI_AUTH=$(kubectl get secret --namespace {{ .Release.Namespace }} {{ include "kvrocks.secretName" . }} -o go-template='{{ "{{" }} index .data "{{ include "kvrocks.secretPasswordKey" . }}" | base64decode {{ "}}" }}')
+{{- end }}
+  redis-cli -p {{ .Values.service.port }} ping
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence is disabled. All data is lost when a pod is deleted.
+{{- end }}

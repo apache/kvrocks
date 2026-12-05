@@ -120,6 +120,14 @@ $ docker run -it -p 6666:6666 apache/kvrocks:nightly
 
 Please visit [Apache Kvrocks on DockerHub](https://hub.docker.com/r/apache/kvrocks) for additional details about images.
 
+### Running Kvrocks on Kubernetes
+
+```shell
+$ helm install my-kvrocks ./charts/kvrocks
+```
+
+See the [Helm chart README](charts/kvrocks/README.md) for replication, authentication and configuration options.
+
 ### Connect Kvrocks service
 
 ```sh

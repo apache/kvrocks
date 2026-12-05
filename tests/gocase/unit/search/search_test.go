@@ -309,3 +309,29 @@ func TestSearchNumeric(t *testing.T) {
 		require.Equal(t, "testidx_dbl_max:k1", res.Val().([]interface{})[1])
 	})
 }
+
+func TestSearchFractionalVectorRange(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+	ctx := context.Background()
+
+	require.NoError(t, rdb.Do(ctx, "JSON.SET", "radius:near", "$", `{"v":[0.25]}`).Err())
+	require.NoError(t, rdb.Do(ctx, "JSON.SET", "radius:far", "$", `{"v":[2]}`).Err())
+	require.NoError(t, rdb.Do(ctx, "FT.CREATE", "radius", "ON", "JSON", "PREFIX", 1, "radius:",
+		"SCHEMA", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT64", "DIM", 1, "DISTANCE_METRIC", "L2").Err())
+
+	var blob bytes.Buffer
+	require.NoError(t, SetBinaryBuffer(&blob, []float64{0}))
+	for _, args := range [][]interface{}{
+		{"FT.SEARCHSQL", "select v from radius where v <-> [0] < 0.5"},
+		{"FT.SEARCH", "radius", "@v:[VECTOR_RANGE 0.5 $BLOB]", "PARAMS", 2, "BLOB", blob.Bytes()},
+	} {
+		hits, err := rdb.Do(ctx, args...).Slice()
+		require.NoError(t, err)
+		require.Len(t, hits, 3)
+		require.Equal(t, int64(1), hits[0])
+		require.Equal(t, "radius:near", hits[1])
+	}
+}

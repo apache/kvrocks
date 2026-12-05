@@ -1,0 +1,99 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Helm Chart
+
+on:
+  push:
+    branches:
+      - unstable
+    paths:
+      - 'charts/**'
+      - '.github/workflows/helm.yaml'
+  pull_request:
+    paths:
+      - 'charts/**'
+      - '.github/workflows/helm.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-install:
+    name: Lint and install the chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Lint
+        run: |
+          helm lint --strict charts/kvrocks
+          for values in charts/kvrocks/ci/*-values.yaml; do
+            helm lint --strict charts/kvrocks -f "$values"
+          done
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+      - name: Install and test
+        run: |
+          for values in charts/kvrocks/ci/*-values.yaml; do
+            release=$(basename "$values" -values.yaml)
+            echo "::group::Install $release"
+            if ! helm install "$release" charts/kvrocks -f "$values" \
+                --namespace "$release" --create-namespace --wait --timeout 5m \
+              || ! helm test "$release" --namespace "$release" --logs; then
+              kubectl get all --namespace "$release"
+              kubectl describe pods --namespace "$release"
+              kubectl logs --namespace "$release" --all-containers --prefix \
+                --selector "app.kubernetes.io/instance=$release" --tail 100
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+  # Nightly chart builds, like the nightly Docker images. They are not Apache releases.
+  publish-nightly:
+    name: Publish nightly chart to GHCR
+    needs: lint-and-install
+    if: github.repository == 'apache/kvrocks' && github.ref == 'refs/heads/unstable' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Package and push
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          base=$(helm show chart charts/kvrocks | sed -n 's/^version: //p')
+          version="${base}-nightly-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          helm package charts/kvrocks --version "$version" --destination dist
+          echo "$REGISTRY_PASSWORD" | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
+          helm push "dist/kvrocks-${version}.tgz" oci://ghcr.io/apache/kvrocks/charts
+          echo "Published oci://ghcr.io/apache/kvrocks/charts/kvrocks:${version}" >> "$GITHUB_STEP_SUMMARY"

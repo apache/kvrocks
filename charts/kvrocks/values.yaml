@@ -1,0 +1,220 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# -- Override the chart name used in resource names and labels.
+nameOverride: ""
+# -- Override the full resource name.
+fullnameOverride: ""
+
+image:
+  repository: apache/kvrocks
+  # -- Image tag. Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# -- Port Kvrocks listens on inside the container.
+port: 6666
+
+# -- Settings written to kvrocks.conf, one `key value` line per entry.
+# Booleans are rendered as `yes`/`no`. See kvrocks.conf in the repository for
+# the full list of options. `bind`, `port`, `dir`, `pidfile`, `daemonize`,
+# `requirepass`, `masterauth` and `slaveof` are managed by the chart.
+config:
+  workers: 8
+  maxclients: 10000
+  log-dir: stdout
+  log-level: info
+  # rocksdb.block_cache_size: 4096
+
+# -- Raw lines appended to kvrocks.conf, for options that need repeated keys
+# such as `rename-command`.
+extraConfig: ""
+
+auth:
+  # -- Require clients to authenticate with a password (`requirepass`).
+  enabled: false
+  # -- Password to use. A random one is generated when empty and no
+  # existingSecret is set.
+  password: ""
+  # -- Use an existing Secret instead of creating one.
+  existingSecret: ""
+  # -- Key in the Secret that holds the password.
+  existingSecretPasswordKey: password
+
+replication:
+  # -- Run additional pods as read replicas of pod 0. There is no automatic
+  # failover: if pod 0 is lost, the replicas keep serving stale reads until it
+  # comes back.
+  enabled: false
+  # -- Number of replicas in addition to the master.
+  replicas: 1
+
+service:
+  type: ClusterIP
+  port: 6666
+  # -- Node port when service.type is NodePort or LoadBalancer.
+  nodePort: ""
+  annotations: {}
+  labels: {}
+  # -- Only used when service.type is LoadBalancer.
+  loadBalancerIP: ""
+  loadBalancerSourceRanges: []
+  # -- Only used when service.type is NodePort or LoadBalancer.
+  externalTrafficPolicy: ""
+
+# -- Read-only Service that load-balances across all pods. Only created when
+# replication is enabled.
+readService:
+  enabled: true
+  type: ClusterIP
+  annotations: {}
+
+persistence:
+  # -- Store data on a PersistentVolumeClaim. When disabled, an emptyDir is
+  # used and all data is lost when the pod is deleted.
+  enabled: true
+  # -- StorageClass for the PVC. Use "-" for an empty storageClassName.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 8Gi
+  annotations: {}
+  labels: {}
+  selector: {}
+  # -- Delete or keep PVCs when the StatefulSet is deleted or scaled down.
+  # Requires Kubernetes 1.27+.
+  persistentVolumeClaimRetentionPolicy: {}
+  #   whenDeleted: Retain
+  #   whenScaled: Retain
+
+serviceAccount:
+  create: true
+  # -- Name of the ServiceAccount. Defaults to the full name when create is true.
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podSecurityContext:
+  runAsUser: 999
+  runAsGroup: 999
+  runAsNonRoot: true
+  fsGroup: 999
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources: {}
+  # requests:
+  #   cpu: 500m
+  #   memory: 1Gi
+  # limits:
+  #   memory: 2Gi
+
+livenessProbe:
+  enabled: true
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 6
+  successThreshold: 1
+
+readinessProbe:
+  enabled: true
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+  successThreshold: 1
+
+# -- Kvrocks opens RocksDB before it listens, so a large database can take a
+# while to start. Liveness checks begin only after this probe succeeds.
+startupProbe:
+  enabled: true
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 30
+  successThreshold: 1
+
+# -- Kvrocks flushes memtables on shutdown, so leave enough time for it.
+terminationGracePeriodSeconds: 60
+
+podManagementPolicy: OrderedReady
+updateStrategy:
+  type: RollingUpdate
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+
+# -- Extra environment variables for the Kvrocks container.
+extraEnv: []
+# -- Extra volumes for the pod.
+extraVolumes: []
+# -- Extra volume mounts for the Kvrocks container.
+extraVolumeMounts: []
+# -- Extra init containers.
+extraInitContainers: []
+# -- Extra sidecar containers.
+extraContainers: []
+
+pdb:
+  create: false
+  minAvailable: ""
+  maxUnavailable: 1
+
+metrics:
+  # -- Run kvrocks_exporter as a sidecar.
+  enabled: false
+  image:
+    repository: kvrocks/kvrocks-exporter
+    tag: "1.0.11"
+    pullPolicy: IfNotPresent
+  port: 9121
+  extraArgs: []
+  resources: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  service:
+    annotations: {}
+    labels: {}
+  serviceMonitor:
+    # -- Create a Prometheus Operator ServiceMonitor.
+    enabled: false
+    namespace: ""
+    labels: {}
+    interval: 30s
+    scrapeTimeout: ""
+    relabelings: []
+    metricRelabelings: []

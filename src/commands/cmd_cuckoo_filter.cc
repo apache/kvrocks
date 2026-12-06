@@ -222,15 +222,17 @@ class CommandCFMExists : public Commander {
   std::vector<std::string> items_;
 };
 
-class CommandCFInsert : public Commander {
+template <bool CheckExists>
+class CommandCFInsertBase : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
-    // CF.INSERT key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]
+    // CF.INSERT / CF.INSERTNX key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]
     if (args.size() < 4) {
       return {Status::RedisParseErr, errWrongNumOfArguments};
     }
 
     insert_options_ = CuckooFilterInsertOptions{};
+    insert_options_.check_items_exists = CheckExists;
     bool has_items = false;
     items_.clear();
 
@@ -282,87 +284,10 @@ class CommandCFInsert : public Commander {
 
     *output = redis::MultiLen(items_.size());
     for (const auto &ret : rets) {
-      switch (ret) {
-        case CuckooFilterInsertResult::kOk:
-          *output += conn->Bool(true);
-          break;
-        case CuckooFilterInsertResult::kFull:
-          *output += conn->GetProtocolVersion() == RESP::v3 ? conn->Bool(false) : redis::Integer(-1);
-          break;
-        case CuckooFilterInsertResult::kExists:
-          __builtin_unreachable();
+      if (!CheckExists && conn->GetProtocolVersion() == RESP::v3) {
+        *output += conn->Bool(ret == CuckooFilterInsertResult::kOk);
+        continue;
       }
-    }
-
-    return Status::OK();
-  }
-
- private:
-  CuckooFilterInsertOptions insert_options_;
-  std::vector<std::string> items_;
-};
-
-class CommandCFInsertNx : public Commander {
- public:
-  Status Parse(const std::vector<std::string> &args) override {
-    // CF.INSERTNX key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]
-    if (args.size() < 4) {
-      return {Status::RedisParseErr, errWrongNumOfArguments};
-    }
-
-    insert_options_ = CuckooFilterInsertOptions{};
-    insert_options_.check_items_exists = true;
-    bool has_items = false;
-    items_.clear();
-
-    CommandParser parser(args, 2);
-    while (parser.Good()) {
-      if (parser.EatEqICase("CAPACITY")) {
-        auto parse_capacity = parser.TakeInt<uint64_t>();
-        if (!parse_capacity.IsOK()) {
-          return {Status::RedisParseErr, "invalid capacity"};
-        }
-        insert_options_.capacity = parse_capacity.GetValue();
-        if (insert_options_.capacity == 0) {
-          return {Status::RedisParseErr, "capacity must be larger than 0"};
-        }
-      } else if (parser.EatEqICase("NOCREATE")) {
-        insert_options_.auto_create = false;
-      } else if (parser.EatEqICase("ITEMS")) {
-        has_items = true;
-        break;
-      } else {
-        return {Status::RedisParseErr, errInvalidSyntax};
-      }
-    }
-
-    if (!has_items) {
-      return {Status::RedisParseErr, errInvalidSyntax};
-    }
-
-    while (parser.Good()) {
-      items_.emplace_back(GET_OR_RET(parser.TakeStr()));
-    }
-
-    if (items_.empty()) {
-      return {Status::RedisParseErr, "num of items should be greater than 0"};
-    }
-
-    return Commander::Parse(args);
-  }
-
-  Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
-    redis::CuckooChain cuckoo_db(srv->storage, conn->GetNamespace());
-    std::vector<CuckooFilterInsertResult> rets;
-
-    auto s = cuckoo_db.Insert(ctx, args_[1], items_, insert_options_, rets);
-
-    if (!s.ok()) {
-      return CuckooFilterCommandStatus(s);
-    }
-
-    *output = redis::MultiLen(items_.size());
-    for (const auto &ret : rets) {
       switch (ret) {
         case CuckooFilterInsertResult::kOk:
           *output += redis::Integer(1);
@@ -383,6 +308,9 @@ class CommandCFInsertNx : public Commander {
   CuckooFilterInsertOptions insert_options_;
   std::vector<std::string> items_;
 };
+
+using CommandCFInsert = CommandCFInsertBase<false>;
+using CommandCFInsertNx = CommandCFInsertBase<true>;
 
 class CommandCFInfo : public Commander {
  private:

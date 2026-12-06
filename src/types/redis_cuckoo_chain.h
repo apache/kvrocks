@@ -131,8 +131,10 @@ class CuckooChain : public Database {
   rocksdb::Status commitPagesAndMetadata(engine::Context &ctx, const Slice &user_key, const std::string &ns_key,
                                          const CuckooChainMetadata *metadata, CuckooPageCache &pages,
                                          const std::string &command);
-  rocksdb::Status mExists(const std::vector<std::string> &items, const CuckooChainMetadata &metadata,
-                          CuckooPageCache &pages, std::vector<bool> *exists);
+  static rocksdb::Status containsFingerprint(const CuckooChainMetadata &metadata, CuckooPageCache &pages, uint64_t hash,
+                                             uint8_t fingerprint, bool *exists);
+  static rocksdb::Status mExists(const std::vector<std::string> &items, const CuckooChainMetadata &metadata,
+                                 CuckooPageCache &pages, std::vector<bool> *exists);
 };
 
 }  // namespace redis

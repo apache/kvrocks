@@ -958,6 +958,35 @@ func TestCuckooFilterRESP3(t *testing.T) {
 	c.MustRead(t, "#t")
 	require.NoError(t, c.WriteArgs("cf.addnx", key, "gamma"))
 	c.MustRead(t, "#f")
+
+	t.Run("CF.INSERTNX returns integers", func(t *testing.T) {
+		const key = "insertnx_resp3"
+		require.NoError(t, c.WriteArgs("cf.reserve", key, "2", "BUCKETSIZE", "1", "EXPANSION", "0"))
+		c.MustRead(t, "+OK")
+		require.NoError(t, c.WriteArgs("cf.insertnx", key, "ITEMS", "alpha", "alpha"))
+		c.MustRead(t, "*2")
+		c.MustRead(t, ":1")
+		c.MustRead(t, ":0")
+
+		args := []string{"cf.insert", key, "ITEMS"}
+		for i := 0; i < 100; i++ {
+			args = append(args, fmt.Sprintf("full_%d", i))
+		}
+		require.NoError(t, c.WriteArgs(args...))
+		c.MustRead(t, "*100")
+		for i := 0; i < 100; i++ {
+			reply, err := c.ReadLine()
+			require.NoError(t, err)
+			require.Contains(t, []string{"#t", "#f"}, reply)
+		}
+		require.NoError(t, c.WriteArgs("cf.exists", key, "beta"))
+		c.MustRead(t, "#f")
+		require.NoError(t, c.WriteArgs("cf.insertnx", key, "ITEMS", "alpha", "beta", "alpha"))
+		c.MustRead(t, "*3")
+		c.MustRead(t, ":0")
+		c.MustRead(t, ":-1")
+		c.MustRead(t, ":0")
+	})
 }
 
 func TestCuckooFilterInsertRESP3(t *testing.T) {

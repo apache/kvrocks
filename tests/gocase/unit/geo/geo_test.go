@@ -21,11 +21,13 @@ package geo
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +40,9 @@ func geoDegrad(deg float64) float64 {
 	return deg * math.Atan(1) * 8 / 360
 }
 
-func geoRandomPointWithSeed(seed int64) (float64, float64) {
-	r := rand.New(rand.NewSource(seed))
-	lon := (-180 + r.Float64()*360)
-	lat := (-70 + r.Float64()*140)
+func geoRandomPoint(r *rand.Rand) (float64, float64) {
+	lon := -180 + r.Float64()*360
+	lat := -70 + r.Float64()*140
 	return lon, lat
 }
 
@@ -143,48 +144,45 @@ func TestGeo(t *testing.T) {
 		}
 	})
 
-	for i, configs := range configsMatrix {
+	for i := range configsMatrix {
 		t.Run("TestGeoAddAndGeoRange", func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			rdb := geoAddAndGeoRangeClients[i]
 			for attempt := 0; attempt < 30; attempt++ {
-				var debuginfo string
 				var seed int64
 				if attempt < len(regressionVectors) {
 					seed = regressionVectors[attempt].seed
 				} else {
 					seed = time.Now().UnixNano()
 				}
-				debuginfo += "rand seed is " + strconv.FormatInt(seed, 10)
 
 				require.NoError(t, rdb.Del(ctx, "mypoints").Err())
+				r := rand.New(rand.NewSource(seed))
 				var radiusKm int64
-				if util.RandomIntWithSeed(10, seed) == 0 {
-					radiusKm = util.RandomIntWithSeed(50000, seed) + 10
+				if r.Int63n(10) == 0 {
+					radiusKm = r.Int63n(50000) + 10
 				} else {
-					radiusKm = util.RandomIntWithSeed(200, seed) + 10
+					radiusKm = r.Int63n(200) + 10
 				}
 				if attempt < len(regressionVectors) {
 					radiusKm = regressionVectors[attempt].km
 				}
 				radiusM := radiusKm * 1000
-				searchLon, searchLat := geoRandomPointWithSeed(seed)
+				searchLon, searchLat := geoRandomPoint(r)
 				if attempt < len(regressionVectors) {
 					searchLon = regressionVectors[attempt].lon
 					searchLat = regressionVectors[attempt].lat
 				}
-				debuginfo += "Search area: " + strconv.FormatFloat(searchLon, 'f', 10, 64) + "," + strconv.FormatFloat(searchLat, 'f', 10, 64) + " " + strconv.FormatInt(radiusKm, 10) + " km"
 				var result []string
-				var argvs []*redis.GeoLocation
+				argvs := make([]*redis.GeoLocation, 0, 20000)
 				for j := 0; j < 20000; j++ {
-					lon, lat := geoRandomPointWithSeed(seed)
+					lon, lat := geoRandomPoint(r)
 					argvs = append(argvs, &redis.GeoLocation{Longitude: lon, Latitude: lat, Name: "place:" + strconv.Itoa(j)})
 					distance := geoDistance(lon, lat, searchLon, searchLat)
 					if distance < float64(radiusM) {
 						result = append(result, "place:"+strconv.Itoa(j))
 					}
-					debuginfo += "place:" + strconv.FormatInt(int64(j), 10) + " " + strconv.FormatInt(int64(lon), 10) + " " + strconv.FormatInt(int64(lat), 10) + " " + strconv.FormatInt(int64(distance)/1000, 10) + " km"
 				}
 				require.NoError(t, rdb.GeoAdd(ctx, "mypoints", argvs...).Err())
 				cmd := rdb.GeoRadius(ctx, "mypoints", searchLon, searchLat, &redis.GeoRadiusQuery{Radius: float64(radiusKm), Unit: "km"})
@@ -216,11 +214,18 @@ func TestGeo(t *testing.T) {
 					}
 				}
 				if !equal {
+					var debuginfo strings.Builder
+					_, _ = fmt.Fprintf(&debuginfo, "rand seed is %d", seed)
+					_, _ = fmt.Fprintf(&debuginfo, "Search area: %.10f,%.10f %d km", searchLon, searchLat, radiusKm)
+					for j, loc := range argvs {
+						distance := geoDistance(loc.Longitude, loc.Latitude, searchLon, searchLat)
+						_, _ = fmt.Fprintf(&debuginfo, "place:%d %d %d %d km", j, int64(loc.Longitude), int64(loc.Latitude), int64(distance)/1000)
+					}
 					diff := compareLists(res, result)
 					t.Log("Redis: ", res)
 					t.Log("Gotest: ", result)
 					t.Log("Diff: ", diff)
-					t.Log("debuginfo: ", debuginfo)
+					t.Log("debuginfo: ", debuginfo.String())
 					vis := make(map[string]int)
 					for _, i := range result {
 						vis[i] += 1
@@ -244,16 +249,12 @@ func TestGeo(t *testing.T) {
 				}
 			}
 		})
-		testGeo(t, configs)
+		testGeo(t, geoAddAndGeoRangeClients[i])
 	}
 }
 
-var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
-	srv := util.StartServer(t, configs)
-	defer srv.Close()
+var testGeo = func(t *testing.T, rdb *redis.Client) {
 	ctx := context.Background()
-	rdb := srv.NewClient()
-	defer func() { require.NoError(t, rdb.Close()) }()
 	t.Run("GEOADD create", func(t *testing.T) {
 		require.EqualValues(t, 1, rdb.GeoAdd(ctx, "nyc", &redis.GeoLocation{Name: "lic market", Longitude: -73.9454966, Latitude: 40.747533}).Val())
 	})

@@ -870,9 +870,13 @@ Status RDB::SaveStringObject(const std::string &value) {
   const size_t len = value.length();
   int enclen = 0;
 
-  // When the length is less than 11, value may be an integer,
-  // so special encoding is performed.
-  if (len <= 11) {
+  // When the length is at most 11, value may be a canonical 32-bit signed integer
+  // (e.g. "-2147483648"), so special encoding is performed. Only canonical forms
+  // (no leading zeros like "007"/"00" or "-0") can be integer-encoded without
+  // losing the original string representation.
+  if (len > 0 && len <= 11 &&
+      ((len == 1 && value[0] == '0') || (value[0] >= '1' && value[0] <= '9') ||
+       (value[0] == '-' && len >= 2 && value[1] >= '1' && value[1] <= '9'))) {
     unsigned char buf[5];
     // convert string to long long
     auto parse_result = ParseInt<long long>(value, 10);

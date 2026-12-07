@@ -61,6 +61,8 @@ struct TopNExecutor : ExecutorNode {
 
         auto order_val = GET_OR_RET(ctx->Retrieve(ctx->db_ctx, row, topn->order->field->info));
         CHECK(order_val.IsNull() || order_val.Is<kqir::Numeric>());
+        // TODO(twice): here we return NaN if this field is not found,
+        // but we should consider to just skip this row instead.
         const auto order = order_val.IsNull() ? std::nan("") : order_val.Get<kqir::Numeric>();
         ComparedRow candidate{std::move(row), order};
         if (rows.size() < total) {

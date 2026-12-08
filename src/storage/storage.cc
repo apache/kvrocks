@@ -31,6 +31,7 @@
 #include <rocksdb/utilities/table_properties_collectors.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -497,6 +498,30 @@ Status Storage::RestoreFromBackup() {
   return s.ok() ? Status::OK() : Status(Status::DBBackupErr, s.ToString());
 }
 
+namespace {
+
+Status SyncDir(rocksdb::Env *env, const std::string &dir) {
+  std::unique_ptr<rocksdb::Directory> d;
+  if (auto s = env->NewDirectory(dir, &d); !s.ok()) {
+    return {Status::NotOK, fmt::format("Failed to open directory '{}'. Error: {}", dir, s.ToString())};
+  }
+  if (auto s = d->Fsync(); !s.ok()) {
+    return {Status::NotOK, fmt::format("Failed to sync directory '{}'. Error: {}", dir, s.ToString())};
+  }
+  return Status::OK();
+}
+
+std::string ParentDir(const std::string &path) {
+  std::filesystem::path p(path);
+  while (!p.has_filename() && p.has_parent_path() && p != p.root_path()) {
+    p = p.parent_path();
+  }
+  auto parent = p.parent_path();
+  return parent.empty() ? "." : parent.string();
+}
+
+}  // namespace
+
 Status Storage::RestoreFromCheckpoint() {
   std::string checkpoint_dir = config_->sync_checkpoint_dir;
   std::string tmp_dir = config_->db_dir + ".tmp";
@@ -511,6 +536,13 @@ Status Storage::RestoreFromCheckpoint() {
   if (!s.ok()) {
     return {Status::NotOK,
             fmt::format("Failed to create database directory '{}'. Error: {}", config_->db_dir, s.ToString())};
+  }
+
+  if (auto s1 = SyncDir(env_, checkpoint_dir); !s1.IsOK()) {
+    if (auto s2 = Open(); !s2.IsOK()) {
+      ERROR("[storage] Failed to reopen database. Error: {}", s2.Msg());
+    }
+    return s1;
   }
 
   // Rename database directory to tmp, so we can restore if replica fails to load the checkpoint from master.
@@ -534,12 +566,31 @@ Status Storage::RestoreFromCheckpoint() {
                                        config_->db_dir, s.ToString())};
   }
 
+  auto db_parent = ParentDir(config_->db_dir);
+  auto checkpoint_parent = ParentDir(checkpoint_dir);
+  if (auto s1 = SyncDir(env_, db_parent); !s1.IsOK()) {
+    env_->RenameFile(config_->db_dir, checkpoint_dir);
+    env_->RenameFile(tmp_dir, config_->db_dir);
+    if (auto s2 = Open(); !s2.IsOK()) {
+      ERROR("[storage] Failed to reopen database. Error: {}", s2.Msg());
+    }
+    return s1;
+  }
+  if (checkpoint_parent != db_parent) {
+    if (auto s1 = SyncDir(env_, checkpoint_parent); !s1.IsOK()) {
+      WARN("[storage] Failed to sync checkpoint parent directory '{}'. Error: {}", checkpoint_parent, s1.Msg());
+    }
+  }
+
   // Open the new database, restore if replica fails to open
   auto s2 = Open();
   if (!s2.IsOK()) {
     WARN("[storage] Failed to open master checkpoint. Error: {}", s2.Msg());
     rocksdb::DestroyDB(config_->db_dir, rocksdb::Options());
     env_->RenameFile(tmp_dir, config_->db_dir);
+    if (auto s1 = SyncDir(env_, db_parent); !s1.IsOK()) {
+      WARN("[storage] Failed to sync database parent directory '{}' after rollback. Error: {}", db_parent, s1.Msg());
+    }
     if (auto s1 = Open(); !s1.IsOK()) {
       ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
     }

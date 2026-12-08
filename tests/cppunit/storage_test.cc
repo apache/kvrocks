@@ -381,3 +381,60 @@ TEST(Storage, ReplDataManagerFileExistsCRC) {
     EXPECT_TRUE(engine::Storage::ReplDataManager::FileExists(storage.get(), test_dir + "/sync", file_name, 0));
   }
 }
+
+TEST(Storage, RestoreFromCheckpoint) {
+  std::error_code ec;
+  const std::string test_dir = "test_restore_checkpoint";
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  ASSERT_TRUE(std::filesystem::create_directory(test_dir, ec));
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  Config src_config;
+  src_config.db_dir = test_dir + "/src_db";
+  src_config.checkpoint_dir = test_dir + "/sync_checkpoint";
+  src_config.slot_id_encoded = false;
+
+  {
+    auto src = std::make_unique<engine::Storage>(&src_config);
+    ASSERT_TRUE(src->Open().IsOK());
+    auto ctx = engine::Context(src.get());
+    rocksdb::WriteBatch batch;
+    batch.Put("restored_key", "restored_val");
+    ASSERT_TRUE(src->Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+    ASSERT_TRUE(src->GetDB()->Flush(rocksdb::FlushOptions()).ok());
+    std::string files;
+    ASSERT_TRUE(engine::Storage::ReplDataManager::GetFullReplDataInfo(src.get(), &files).IsOK());
+  }
+
+  Config dst_config;
+  dst_config.db_dir = test_dir + "/dst_db";
+  dst_config.checkpoint_dir = test_dir + "/dst_checkpoint";
+  dst_config.sync_checkpoint_dir = src_config.checkpoint_dir;
+  dst_config.backup_dir = test_dir + "/dst_backup";
+  dst_config.slot_id_encoded = false;
+
+  auto dst = std::make_unique<engine::Storage>(&dst_config);
+  ASSERT_TRUE(dst->Open().IsOK());
+  {
+    auto ctx = engine::Context(dst.get());
+    rocksdb::WriteBatch batch;
+    batch.Put("old_key", "old_val");
+    ASSERT_TRUE(dst->Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+  }
+
+  dst->CloseDB();
+  ASSERT_TRUE(dst->RestoreFromCheckpoint().IsOK());
+
+  std::string val;
+  auto ctx = engine::Context(dst.get());
+  ASSERT_TRUE(dst->Get(ctx, rocksdb::ReadOptions(), "restored_key", &val).ok());
+  EXPECT_EQ(val, "restored_val");
+  EXPECT_TRUE(dst->Get(ctx, rocksdb::ReadOptions(), "old_key", &val).IsNotFound());
+
+  dst->CloseDB();
+  EXPECT_FALSE(dst->RestoreFromCheckpoint().IsOK());
+  val.clear();
+  ASSERT_TRUE(dst->Get(ctx, rocksdb::ReadOptions(), "restored_key", &val).ok());
+  EXPECT_EQ(val, "restored_val");
+}

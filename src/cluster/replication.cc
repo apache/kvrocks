@@ -1096,7 +1096,9 @@ Status ReplicationThread::fetchFile(int sock_fd, evbuffer *evbuf, const std::str
       if (data_len < 0) {
         return {Status::NotOK, "read sst file data error"};
       }
-      tmp_file->Append(rocksdb::Slice(data, data_len));
+      if (auto rs = tmp_file->Append(rocksdb::Slice(data, data_len)); !rs.ok()) {
+        return {Status::NotOK, fmt::format("failed to append to tmp file '{}': {}", file, rs.ToString())};
+      }
       // Only calculate crc when the expected crc is not 0
       if (crc != 0) {
         tmp_crc = rocksdb::crc32c::Extend(tmp_crc, data, data_len);
@@ -1117,6 +1119,15 @@ Status ReplicationThread::fetchFile(int sock_fd, evbuffer *evbuf, const std::str
   // Verify file crc checksum if crc is not 0
   if (crc && crc != tmp_crc) {
     return {Status::NotOK, fmt::format("CRC mismatched, {} was expected but got {}", crc, tmp_crc)};
+  }
+  if (auto rs = tmp_file->Flush(); !rs.ok()) {
+    return {Status::NotOK, fmt::format("failed to flush tmp file '{}': {}", file, rs.ToString())};
+  }
+  if (auto rs = tmp_file->Sync(); !rs.ok()) {
+    return {Status::NotOK, fmt::format("failed to sync tmp file '{}': {}", file, rs.ToString())};
+  }
+  if (auto rs = tmp_file->Close(); !rs.ok()) {
+    return {Status::NotOK, fmt::format("failed to close tmp file '{}': {}", file, rs.ToString())};
   }
   // File is OK, rename to formal name
   auto s = engine::Storage::ReplDataManager::SwapTmpFile(storage_, dir, file);

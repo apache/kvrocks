@@ -130,6 +130,25 @@ TEST(PlanExecutorTest, TopN) {
   }
 }
 
+TEST(PlanExecutorTest, TopNDescending) {
+  const auto* field = FieldI("f3");
+  auto op = std::make_unique<TopN>(
+      std::make_unique<Mock>(std::vector<ExecutorNode::RowType>{
+          {"missing", {{field, Null{}}}, IndexI()},
+          {"a", {{field, N(4)}}, IndexI()},
+          {"b", {{field, N(2)}}, IndexI()},
+          {"c", {{field, N(7)}}, IndexI()},
+          {"d", {{field, N(8)}}, IndexI()},
+      }),
+      std::make_unique<SortByClause>(SortByClause::DESC, std::make_unique<FieldRef>("f3", field)),
+      std::make_unique<LimitClause>(1, 2));
+
+  auto ctx = ExecutorContext(op.get());
+  ASSERT_EQ(NextRow(ctx).key, "c");
+  ASSERT_EQ(NextRow(ctx).key, "a");
+  ASSERT_EQ(ctx.Next().GetValue(), exe_end);
+}
+
 TEST(PlanExecutorTest, Filter) {
   std::vector<ExecutorNode::RowType> data{
       {"a", {{FieldI("f3"), N(4)}}, IndexI()}, {"b", {{FieldI("f3"), N(2)}}, IndexI()},

@@ -145,8 +145,8 @@ TEST(RedisQueryParserTest, MaxNestingDepth) {
   auto make_not_query = [](size_t depth) { return std::string(depth, '-') + "@a:[1 2]"; };
   auto make_paren_query = [](size_t depth) { return std::string(depth, '(') + "@a:[1 2]" + std::string(depth, ')'); };
 
-  // Expected limits follow kqir::kMaxQueryNestingDepth (issue 3810): up to 100 nested
-  // NOT/parenthesis levels are accepted; 101 levels are rejected with a depth error.
+  // Expected limits follow kqir::kMaxQueryNestingDepth (issue 3810): up to 32 nested
+  // NOT/parenthesis levels are accepted; 33 levels are rejected with a depth error.
   ASSERT_EQ(Parse(make_not_query(kqir::kMaxQueryNestingDepth)).Msg(), Status::ok_msg);
   ASSERT_EQ(Parse(make_not_query(kqir::kMaxQueryNestingDepth + 1)).Msg(), "maximum query nesting depth exceeded");
   ASSERT_EQ(Parse(make_not_query(20000)).Msg(), "maximum query nesting depth exceeded");
@@ -163,7 +163,7 @@ TEST(RedisQueryParserTest, MaxNestingDepth) {
   ASSERT_EQ(Parse(mixed_ok).Msg(), Status::ok_msg);
   ASSERT_EQ(Parse("-" + mixed_ok).Msg(), "maximum query nesting depth exceeded");
 
-  // Deepest tree within kMaxQueryNestingDepth: a top-level OR/AND plus 100
+  // Deepest tree within kMaxQueryNestingDepth: a top-level OR/AND plus 32
   // parenthesized groups, i.e. A | A (A | A (... (A | A A))) with A = @a:[1 2].
   // Alternating OR/AND at successive levels is not the worst case.
   const std::string A = "@a:[1 2]";

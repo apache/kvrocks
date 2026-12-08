@@ -33,12 +33,13 @@
 namespace kqir {
 
 // Cap query nesting depth so deeply nested expressions cannot exhaust the
-// worker thread stack during PEGTL parsing or IR transformation.
-inline constexpr size_t kMaxQueryNestingDepth = 100;
+// worker thread stack during PEGTL parsing, IR transformation, or query
+// optimization passes (including on 128 KiB default stacks such as Alpine/musl).
+inline constexpr size_t kMaxQueryNestingDepth = 32;
 // Each parenthesized group adds at most two parse-tree nodes (OR and AND).
 // Adding the root, SearchStmt, WhereClause, the outermost OR/AND, and the leaf
 // (including its numeric literal) gives a measured worst-case IR transformation
-// depth of 206. The +16 sets the limit at 216 to leave a margin.
+// depth of 70. The +16 sets the limit at 80 to leave a margin.
 inline constexpr size_t kMaxIRTransformDepth = kMaxQueryNestingDepth * 2 + 16;
 
 // MaxDepth is kMaxQueryNestingDepth + 1 so the innermost atom (BooleanExpr)

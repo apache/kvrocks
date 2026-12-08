@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -341,4 +342,120 @@ func TestSearchTopNDescending(t *testing.T) {
 		require.Equal(t, int64(1), hits[0])
 		require.Equal(t, tc.key, hits[1])
 	}
+}
+
+func TestSearchQueryNestingDepth(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	require.NoError(t, rdb.Do(ctx, "FT.CREATE", "idx_depth", "ON", "HASH", "PREFIX", "1", "depth:", "SCHEMA", "a", "TAG", "b", "NUMERIC").Err())
+	require.NoError(t, rdb.Do(ctx, "HSET", "depth:k1", "a", "x", "b", "10").Err())
+	require.NoError(t, rdb.Do(ctx, "HSET", "depth:k2", "a", "w,y", "b", "20").Err())
+	require.NoError(t, rdb.Do(ctx, "HSET", "depth:k3", "a", "w,z", "b", "30").Err())
+
+	// Matches kqir::kMaxQueryNestingDepth (issue 3810): up to 32 nested levels
+	// succeed end-to-end on server worker threads; 33+ levels return a depth error.
+	const maxDepth = 32
+	const depthErrMsg = "maximum query nesting depth exceeded"
+
+	verifyKeys := func(t *testing.T, res *redis.Cmd, expectedKeys ...string) {
+		t.Helper()
+		require.NoError(t, res.Err())
+		vals, ok := res.Val().([]interface{})
+		require.True(t, ok)
+		require.Len(t, vals, len(expectedKeys)*2+1)
+		require.Equal(t, int64(len(expectedKeys)), vals[0])
+
+		actualKeys := make([]string, 0, len(expectedKeys))
+		for i := 1; i < len(vals); i += 2 {
+			key, ok := vals[i].(string)
+			require.True(t, ok)
+			actualKeys = append(actualKeys, key)
+		}
+		require.ElementsMatch(t, expectedKeys, actualKeys)
+	}
+
+	makeWorstRedis := func(depth int, a, b, c string) string {
+		q := "(" + a + " | " + b + " " + c + ")"
+		for i := 1; i < depth; i++ {
+			q = "(" + a + " | " + b + " " + q + ")"
+		}
+		return a + " | " + b + " " + q
+	}
+
+	makeWorstSQL := func(depth int, a, b, c string) string {
+		q := "(" + a + " or " + b + " and " + c + ")"
+		for i := 1; i < depth; i++ {
+			q = "(" + a + " or " + b + " and " + q + ")"
+		}
+		return "select * from idx_depth where " + a + " or " + b + " and " + q
+	}
+
+	t.Run("FT.SEARCH within depth limit", func(t *testing.T) {
+		parenQuery := strings.Repeat("(", maxDepth) + "@b:[20 20]" + strings.Repeat(")", maxDepth)
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", parenQuery), "depth:k2")
+
+		notQuery := strings.Repeat("-", maxDepth) + "@b:[20 20]"
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", notQuery), "depth:k2")
+
+		// Worst-case nested OR/AND queries produce 2*maxDepth+2 alternating OR/AND IR
+		// levels; tag leaves skip numeric interval folding and keep the full depth
+		// through IndexSelection, FilterExecutor, and tree destruction.
+		worstNumeric := makeWorstRedis(maxDepth, "@b:[10 10]", "@b:[20 30]", "@b:[20 20]")
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", worstNumeric), "depth:k1", "depth:k2")
+
+		worstTag := makeWorstRedis(maxDepth, "@a:{x}", "@a:{w}", "@a:{y}")
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", worstTag), "depth:k1", "depth:k2")
+	})
+
+	t.Run("FT.SEARCH exceeding depth limit", func(t *testing.T) {
+		for _, depth := range []int{maxDepth + 1, 20000} {
+			parenQuery := strings.Repeat("(", depth) + "@b:[20 20]" + strings.Repeat(")", depth)
+			require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", parenQuery).Err(), depthErrMsg)
+
+			notQuery := strings.Repeat("-", depth) + "@b:[20 20]"
+			require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", notQuery).Err(), depthErrMsg)
+		}
+
+		worstTooDeep := makeWorstRedis(maxDepth+1, "@a:{x}", "@a:{w}", "@a:{y}")
+		require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", worstTooDeep).Err(), depthErrMsg)
+		require.ErrorContains(t, rdb.Do(ctx, "FT.EXPLAIN", "idx_depth", strings.Repeat("-", 20000)+"@b:[20 20]").Err(), depthErrMsg)
+
+		// Verify the worker thread survived and subsequent normal queries still work.
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCH", "idx_depth", "@b:[20 20]"), "depth:k2")
+	})
+
+	t.Run("FT.SEARCHSQL within depth limit", func(t *testing.T) {
+		parenQuery := "select * from idx_depth where " + strings.Repeat("(", maxDepth) + "b = 20" + strings.Repeat(")", maxDepth)
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCHSQL", parenQuery), "depth:k2")
+
+		notQuery := "select * from idx_depth where " + strings.Repeat("not ", maxDepth) + "b = 20"
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCHSQL", notQuery), "depth:k2")
+
+		worstNumeric := makeWorstSQL(maxDepth, "b = 10", "b >= 20", "b = 20")
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCHSQL", worstNumeric), "depth:k1", "depth:k2")
+
+		worstTag := makeWorstSQL(maxDepth, `a hastag "x"`, `a hastag "w"`, `a hastag "y"`)
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCHSQL", worstTag), "depth:k1", "depth:k2")
+	})
+
+	t.Run("FT.SEARCHSQL exceeding depth limit", func(t *testing.T) {
+		for _, depth := range []int{maxDepth + 1, 20000} {
+			parenQuery := "select * from idx_depth where " + strings.Repeat("(", depth) + "b = 20" + strings.Repeat(")", depth)
+			require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCHSQL", parenQuery).Err(), depthErrMsg)
+
+			notQuery := "select * from idx_depth where " + strings.Repeat("not ", depth) + "b = 20"
+			require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCHSQL", notQuery).Err(), depthErrMsg)
+		}
+
+		worstTooDeep := makeWorstSQL(maxDepth+1, `a hastag "x"`, `a hastag "w"`, `a hastag "y"`)
+		require.ErrorContains(t, rdb.Do(ctx, "FT.SEARCHSQL", worstTooDeep).Err(), depthErrMsg)
+
+		// Verify the worker thread survived and subsequent normal queries still work.
+		verifyKeys(t, rdb.Do(ctx, "FT.SEARCHSQL", "select * from idx_depth where b = 20"), "depth:k2")
+	})
 }

@@ -181,8 +181,8 @@ TEST(SQLParserTest, MaxNestingDepth) {
     return "select a from b where " + std::string(depth, '(') + "true" + std::string(depth, ')');
   };
 
-  // Expected limits follow kqir::kMaxQueryNestingDepth (issue 3810): up to 100 nested
-  // NOT/parenthesis levels are accepted; 101 levels are rejected with a depth error.
+  // Expected limits follow kqir::kMaxQueryNestingDepth (issue 3810): up to 32 nested
+  // NOT/parenthesis levels are accepted; 33 levels are rejected with a depth error.
   ASSERT_EQ(Parse(make_not_query(kqir::kMaxQueryNestingDepth)).Msg(), Status::ok_msg);
   ASSERT_EQ(Parse(make_not_query(kqir::kMaxQueryNestingDepth + 1)).Msg(), "maximum query nesting depth exceeded");
   ASSERT_EQ(Parse(make_not_query(20000)).Msg(), "maximum query nesting depth exceeded");
@@ -191,7 +191,15 @@ TEST(SQLParserTest, MaxNestingDepth) {
   ASSERT_EQ(Parse(make_paren_query(kqir::kMaxQueryNestingDepth + 1)).Msg(), "maximum query nesting depth exceeded");
   ASSERT_EQ(Parse(make_paren_query(20000)).Msg(), "maximum query nesting depth exceeded");
 
-  // Deepest tree within kMaxQueryNestingDepth: a top-level OR/AND plus 100
+  // Mixed NOT and parenthesized expressions share the same nesting budget.
+  std::string mixed_ok;
+  for (size_t i = 0; i < kqir::kMaxQueryNestingDepth / 2; ++i) mixed_ok += "not (";
+  mixed_ok += "true";
+  for (size_t i = 0; i < kqir::kMaxQueryNestingDepth / 2; ++i) mixed_ok += ")";
+  ASSERT_EQ(Parse("select a from b where " + mixed_ok).Msg(), Status::ok_msg);
+  ASSERT_EQ(Parse("select a from b where not " + mixed_ok).Msg(), "maximum query nesting depth exceeded");
+
+  // Deepest tree within kMaxQueryNestingDepth: a top-level OR/AND plus 32
   // parenthesized groups, i.e. A or A and (A or A and (... (A or A and A))).
   // Alternating OR/AND at successive levels is not the worst case.
   for (const auto& leaf : {"a > 1", "v <-> [1,2] < 3"}) {

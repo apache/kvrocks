@@ -127,12 +127,35 @@ TEST_P(Kvrocks2RedisParserTest, FullExportUsesPerKeyEncodingAndAbsoluteExpiratio
         redis::ArrayOfBulkStrings({"HSET", "b{hash}", "b-empty", ""}),
         redis::ArrayOfBulkStrings({"HSET", "b{hash}", "d-live", "live"}),
         redis::ArrayOfBulkStrings({"HPEXPIREAT", "b{hash}", std::to_string(field_expire), "FIELDS", "1", "d-live"}),
-        redis::ArrayOfBulkStrings({"EXPIREAT", "b{hash}", std::to_string(stored_key_expire / 1000)})};
+        redis::ArrayOfBulkStrings({"PEXPIREAT", "b{hash}", std::to_string(stored_key_expire)})};
     ASSERT_EQ(writer.commands.size(), 2);
     EXPECT_EQ(writer.commands.at("ns"), expected);
     EXPECT_EQ(writer.commands.at("other"),
               std::vector<std::string>{redis::ArrayOfBulkStrings({"HSET", "b{hash}", "field", legacy_value})});
   }
+}
+
+TEST_P(Kvrocks2RedisParserTest, FullExportPreservesStringExpiration) {
+  const bool use_64bit_encoding = std::get<1>(GetParam());
+  const uint64_t key_expire = 4000000060456ULL;
+  Metadata metadata(kRedisString, false, use_64bit_encoding);
+  metadata.expire = key_expire;
+  std::string bytes;
+  metadata.Encode(&bytes);
+  bytes.append("value");
+  auto ns_key = ComposeNamespaceKey("ns", "key", storage_->IsSlotIdEncoded());
+  auto *cf = storage_->GetCFHandle(ColumnFamilyID::Metadata);
+  ASSERT_TRUE(storage_->GetDB()->Put(storage_->DefaultWriteOptions(), cf, ns_key, bytes).ok());
+
+  RecordingWriter writer;
+  Parser parser(storage_.get(), &writer);
+  ASSERT_TRUE(parser.ParseFullDB().IsOK());
+  auto stored_key_expire = use_64bit_encoding ? key_expire : Metadata::ExpireMsToS(key_expire) * 1000;
+  std::vector<std::string> expected = {
+      redis::ArrayOfBulkStrings({"SET", "key", "value"}),
+      redis::ArrayOfBulkStrings({"PEXPIREAT", "key", std::to_string(stored_key_expire)})};
+  ASSERT_EQ(writer.commands.size(), 1);
+  EXPECT_EQ(writer.commands.at("ns"), expected);
 }
 
 TEST_P(Kvrocks2RedisParserTest, InvalidHashDataAndWriterErrorsAreNotIgnored) {

@@ -221,6 +221,8 @@ void Worker::newUnixSocketConnection(evconnlistener *listener, evutil_socket_t f
   conn->SetCB(bev);
   bufferevent_enable(bev, EV_READ);
 
+  conn->SetAddr(srv->GetConfig()->unixsocket, 0);
+
   auto s = AddConnection(conn);
   if (!s.IsOK()) {
     s = util::SockSend(fd, redis::Error(s));
@@ -231,7 +233,6 @@ void Worker::newUnixSocketConnection(evconnlistener *listener, evutil_socket_t f
     return;
   }
 
-  conn->SetAddr(srv->GetConfig()->unixsocket, 0);
   if (rate_limit_group_) {
     bufferevent_add_to_rate_limit_group(bev, rate_limit_group_);
   }

@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <map>
 #include <memory>
 
@@ -150,6 +151,9 @@ struct SemaChecker {
         v->field->info = &iter->second;
 
         auto meta = v->field->info->MetadataAs<redis::HnswVectorFieldMetadata>();
+        if (!std::isfinite(v->range->val)) {
+          return {Status::NotOK, "vector range must be finite"};
+        }
         if (meta->distance_metric == redis::DistanceMetric::L2 && v->range->val < 0) {
           return {Status::NotOK, "range cannot be a negative number for l2 distance metric"};
         }

@@ -258,6 +258,24 @@ TEST(PlanExecutorTest, Filter) {
   }
 }
 
+TEST(PlanExecutorTest, FilterFractionalVectorRange) {
+  const auto* field = FieldI("f4");
+  auto op = std::make_unique<Filter>(
+      std::make_unique<Mock>(std::vector<ExecutorNode::RowType>{
+          {"far", {{field, V({2, 2, 3})}}, IndexI()},
+          {"near", {{field, V({1.25, 2, 3})}}, IndexI()},
+      }),
+      std::make_unique<VectorRangeExpr>(std::make_unique<FieldRef>("f4", field), std::make_unique<NumericLiteral>(0.5),
+                                        std::make_unique<VectorLiteral>(std::vector<double>{1, 2, 3})));
+
+  auto ctx = ExecutorContext(op.get());
+  auto result = ctx.Next();
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(std::holds_alternative<ExecutorNode::RowType>(*result));
+  EXPECT_EQ(std::get<ExecutorNode::RowType>(*result).key, "near");
+  EXPECT_EQ(ctx.Next().GetValue(), exe_end);
+}
+
 TEST(PlanExecutorTest, Limit) {
   std::vector<ExecutorNode::RowType> data{
       {"a", {{FieldI("f3"), N(4)}}, IndexI()}, {"b", {{FieldI("f3"), N(2)}}, IndexI()},
@@ -532,6 +550,19 @@ TEST_F(PlanExecutorTestC, HnswVectorFieldScans) {
     ASSERT_EQ(NextRow(ctx).key, "test2:f");
     ASSERT_EQ(NextRow(ctx).key, "test2:g");
     ASSERT_EQ(NextRow(ctx).key, "test2:e");
+    ASSERT_EQ(ctx.Next().GetValue(), exe_end);
+  }
+
+  {
+    std::vector<double> query_vector = {10.25, 11, 12};
+    auto op =
+        std::make_unique<HnswVectorFieldRangeScan>(std::make_unique<FieldRef>("f4", FieldI("f4")), query_vector, 0.5);
+
+    auto ctx = ExecutorContext(op.get(), storage_.get());
+    auto result = ctx.Next();
+    ASSERT_TRUE(result);
+    ASSERT_TRUE(std::holds_alternative<ExecutorNode::RowType>(*result));
+    ASSERT_EQ(std::get<ExecutorNode::RowType>(*result).key, "test2:d");
     ASSERT_EQ(ctx.Next().GetValue(), exe_end);
   }
 

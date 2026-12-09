@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <variant>
 
 #include "parse_util.h"
@@ -132,9 +133,9 @@ struct QueryExprEvaluator {
     GET_OR_RET(redis::VectorItem::Create({}, r_values, meta, &right));
 
     auto dist = GET_OR_RET(redis::ComputeSimilarity(left, right));
-    auto effective_range = v->range->val * (1 + meta->epsilon);
+    const auto effective_range = std::abs(v->range->val * (1 + meta->epsilon));
 
-    return (dist >= -abs(effective_range) && dist <= abs(effective_range));
+    return dist >= -effective_range && dist <= effective_range;
   }
 };
 

@@ -26,12 +26,6 @@
 #include "types/json.h"
 #include "types/redis_json.h"
 
-class TestableParser : public Parser {
- public:
-  using Parser::parseJsonKV;
-  using Parser::Parser;
-};
-
 class RecordingWriter : public Writer {
  public:
   RecordingWriter() : Writer(nullptr) {}
@@ -219,39 +213,6 @@ TEST_P(Kvrocks2RedisParserTest, FullJsonExportPreservesValuesAndAbsoluteExpirati
     ASSERT_TRUE(parser.ParseFullDB().IsOK());
     EXPECT_EQ(writer.commands, expected);
   }
-}
-
-TEST_P(Kvrocks2RedisParserTest, JsonExpirationDuringExportIsSkipped) {
-  const uint64_t expire = 1000;
-  RecordingWriter writer;
-  TestableParser parser(storage_.get(), &writer);
-  for (auto format : {JsonStorageFormat::JSON, JsonStorageFormat::CBOR}) {
-    auto value = JsonValue::FromString(R"({"a":1})");
-    ASSERT_TRUE(value.IsOK());
-    auto payload = format == JsonStorageFormat::JSON ? value->Dump() : value->DumpCBOR();
-    ASSERT_TRUE(payload.IsOK());
-    putJson("ns", "a{json}", format, *payload, expire);
-    auto ns_key = ComposeNamespaceKey("ns", "a{json}", storage_->IsSlotIdEncoded());
-    std::string bytes;
-    ASSERT_TRUE(
-        storage_->GetDB()
-            ->Get(storage_->DefaultScanOptions(), storage_->GetCFHandle(ColumnFamilyID::Metadata), ns_key, &bytes)
-            .ok());
-    JsonMetadata metadata;
-    Slice rest(bytes);
-    ASSERT_TRUE(metadata.Decode(&rest).ok());
-    // Model a key that passes the scan's first check at its deadline but expires before the helper runs.
-    ASSERT_FALSE(metadata.ExpireAt(expire));
-    JsonValue decoded;
-    ASSERT_TRUE(redis::Json::FromRawString(bytes, &decoded).IsNotFound());
-    ASSERT_TRUE(parser.parseJsonKV(ns_key, bytes, metadata.expire).IsOK());
-    EXPECT_TRUE(writer.commands.empty());
-  }
-
-  putJson("ns", "b{json}", JsonStorageFormat::JSON, R"({"live":true})");
-  ASSERT_TRUE(parser.ParseFullDB().IsOK());
-  EXPECT_EQ(writer.commands["ns"],
-            std::vector<std::string>{redis::ArrayOfBulkStrings({"JSON.SET", "b{json}", "$", R"({"live":true})"})});
 }
 
 TEST_P(Kvrocks2RedisParserTest, FullJsonExportPropagatesWriterErrors) {

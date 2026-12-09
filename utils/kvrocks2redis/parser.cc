@@ -86,8 +86,6 @@ Status Parser::parseSimpleKV(const Slice &ns_key, const Slice &value, uint64_t e
 Status Parser::parseJsonKV(const Slice &ns_key, const Slice &value, uint64_t expire) {
   JsonValue json_value;
   auto ds = redis::Json::FromRawString(value.ToStringView(), &json_value);
-  // The key may expire after ParseFullDB's initial expiration check.
-  if (ds.IsNotFound()) return Status::OK();
   if (!ds.ok()) return {Status::NotOK, ds.ToString()};
   auto json_bytes = GET_OR_RET(json_value.Dump());
   auto [ns, user_key] = ExtractNamespaceKey<std::string>(ns_key, slot_id_encoded_);

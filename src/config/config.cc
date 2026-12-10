@@ -181,6 +181,8 @@ Config::Config() {
       {"timeout", false, new IntField(&timeout, 0, 0, INT_MAX)},
       {"tcp-backlog", true, new IntField(&backlog, 511, 0, INT_MAX)},
       {"maxclients", false, new IntField(&maxclients, 10240, 0, INT_MAX)},
+      {"maxclients-reserved", false, new IntField(&maxclients_reserved, 0, 0, INT_MAX)},
+      {"priority-subnets", false, new StringField(&priority_subnets_str_, "")},
       {"client-output-buffer-limit", false,
        new StringField(&client_output_buffer_limit_str_, "normal 0 0 0 slave 0 0 0 pubsub 0 0 0")},
       {"max-backup-to-keep", false, new IntField(&max_backup_to_keep, 1, 0, 1)},
@@ -418,6 +420,13 @@ void Config::initFieldValidator() {
          std::vector<std::string> args = util::Split(v, " \t");
          return compaction_checker_cron.SetScheduleTime(args);
        }},
+      {"priority-subnets",
+       []([[maybe_unused]] const std::string &k, const std::string &v) -> Status {
+         if (!util::ParseSubnetList(v)) {
+           return {Status::NotOK, "Invalid IP address or CIDR subnet in priority-subnets"};
+         }
+         return Status::OK();
+       }},
       {"rename-command",
        []([[maybe_unused]] const std::string &k, const std::string &v) -> Status {
          std::vector<std::string> all_args = util::Split(v, "\n");
@@ -615,6 +624,15 @@ void Config::initFieldCallback() {
            [](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
              if (!srv) return Status::OK();
              srv->AdjustOpenFilesLimit();
+             return Status::OK();
+           }},
+          {"priority-subnets",
+           [this]([[maybe_unused]] Server *srv, [[maybe_unused]] const std::string &k, const std::string &v) -> Status {
+             auto subnets = util::ParseSubnetList(v);
+             if (!subnets) return {Status::NotOK, "Invalid IP address or CIDR subnet in priority-subnets"};
+             auto snapshot = std::make_shared<const std::vector<util::Subnet>>(std::move(*subnets));
+             std::lock_guard<std::mutex> guard(priority_subnets_mu_);
+             priority_subnets_ = std::move(snapshot);
              return Status::OK();
            }},
           {"client-output-buffer-limit",
@@ -1065,6 +1083,11 @@ Status Config::Load(const CLIOptions &opts) {
     }
   }
   return finish();
+}
+
+std::shared_ptr<const std::vector<util::Subnet>> Config::GetPrioritySubnets() const {
+  std::lock_guard<std::mutex> guard(priority_subnets_mu_);
+  return priority_subnets_;
 }
 
 void Config::Get(const std::string &key, std::vector<std::string> *values) const {

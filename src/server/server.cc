@@ -864,6 +864,10 @@ int Server::IncrClientNum() {
 
 int Server::DecrClientNum() { return connected_clients_.fetch_sub(1, std::memory_order_relaxed); }
 
+int Server::IncrPriorityClientNum() { return priority_clients_.fetch_add(1, std::memory_order_relaxed); }
+
+int Server::DecrPriorityClientNum() { return priority_clients_.fetch_sub(1, std::memory_order_relaxed); }
+
 int Server::IncrMonitorClientNum() { return monitor_clients_.fetch_add(1, std::memory_order_relaxed); }
 
 int Server::DecrMonitorClientNum() { return monitor_clients_.fetch_sub(1, std::memory_order_relaxed); }
@@ -1255,6 +1259,7 @@ Server::InfoEntries Server::GetClientsInfo() {
   InfoEntries entries;
   entries.emplace_back("maxclients", config_->maxclients);
   entries.emplace_back("connected_clients", connected_clients_.load());
+  entries.emplace_back("connected_priority_clients", priority_clients_.load());
   entries.emplace_back("monitor_clients", monitor_clients_.load());
   entries.emplace_back("blocked_clients", blocked_clients_.load());
   return entries;

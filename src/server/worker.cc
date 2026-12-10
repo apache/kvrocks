@@ -363,9 +363,11 @@ Status Worker::AddConnection(redis::Connection *c, bool is_new_connection) {
   bool is_priority = c->IsPriority();
   int total_clients = srv->IncrClientNum();
   if (is_priority) srv->IncrPriorityClientNum();
-  auto rollback = [this, is_priority] {
+  auto rollback = [this, is_priority, is_new_connection] {
     srv->DecrClientNum();
     if (is_priority) srv->DecrPriorityClientNum();
+    // Like Valkey, count refused new connections only, not failed migrations between workers.
+    if (is_new_connection) srv->IncrRejectedConnNum(is_priority);
   };
 
   if (total_clients >= max_clients) {

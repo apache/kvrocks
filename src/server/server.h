@@ -341,6 +341,7 @@ class Server {
   int IncrPriorityClientNum();
   int DecrPriorityClientNum();
   int GetPriorityClientNum() const { return priority_clients_.load(std::memory_order_relaxed); }
+  void IncrRejectedConnNum(bool is_priority);
   int IncrMonitorClientNum();
   int DecrMonitorClientNum();
   int IncrBlockedClientNum();
@@ -433,6 +434,8 @@ class Server {
   std::atomic<int> priority_clients_{0};
   std::atomic<int> monitor_clients_{0};
   std::atomic<uint64_t> total_clients_{0};
+  std::atomic<uint64_t> rejected_conns_{0};
+  std::atomic<uint64_t> rejected_priority_conns_{0};
 
   // slave
   std::shared_mutex slave_threads_mu_;

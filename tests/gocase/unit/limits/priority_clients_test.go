@@ -31,10 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func infoClientsInt(t *testing.T, rdb *redis.Client, key string) int {
-	v, err := strconv.Atoi(util.FindInfoEntry(rdb, key, "clients"))
+func infoInt(t *testing.T, rdb *redis.Client, key, section string) int {
+	v, err := strconv.Atoi(util.FindInfoEntry(rdb, key, section))
 	require.NoError(t, err)
 	return v
+}
+
+func infoClientsInt(t *testing.T, rdb *redis.Client, key string) int {
+	return infoInt(t, rdb, key, "clients")
 }
 
 // connectAndPing opens a raw connection and returns it with the reply to PING.
@@ -81,6 +85,8 @@ func TestPriorityClients(t *testing.T) {
 
 		require.Equal(t, 3, infoClientsInt(t, rdb, "connected_clients"))
 		require.Equal(t, 0, infoClientsInt(t, rdb, "connected_priority_clients"))
+		require.Equal(t, 1, infoInt(t, rdb, "rejected_connections", "stats"))
+		require.Equal(t, 0, infoInt(t, rdb, "rejected_priority_connections", "stats"))
 	})
 
 	t.Run("priority clients can use connections up to maxclients", func(t *testing.T) {
@@ -98,6 +104,8 @@ func TestPriorityClients(t *testing.T) {
 
 		require.Equal(t, 5, infoClientsInt(t, rdb, "connected_clients"))
 		require.Equal(t, 2, infoClientsInt(t, rdb, "connected_priority_clients"))
+		require.Equal(t, 2, infoInt(t, rdb, "rejected_connections", "stats"))
+		require.Equal(t, 1, infoInt(t, rdb, "rejected_priority_connections", "stats"))
 
 		for _, c := range priorityConns {
 			require.NoError(t, c.Close())

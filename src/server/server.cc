@@ -868,6 +868,11 @@ int Server::IncrPriorityClientNum() { return priority_clients_.fetch_add(1, std:
 
 int Server::DecrPriorityClientNum() { return priority_clients_.fetch_sub(1, std::memory_order_relaxed); }
 
+void Server::IncrRejectedConnNum(bool is_priority) {
+  rejected_conns_.fetch_add(1, std::memory_order_relaxed);
+  if (is_priority) rejected_priority_conns_.fetch_add(1, std::memory_order_relaxed);
+}
+
 int Server::IncrMonitorClientNum() { return monitor_clients_.fetch_add(1, std::memory_order_relaxed); }
 
 int Server::DecrMonitorClientNum() { return monitor_clients_.fetch_sub(1, std::memory_order_relaxed); }
@@ -1415,6 +1420,8 @@ Server::InfoEntries Server::GetStatsInfo() {
                        static_cast<float>(stats.GetInstantaneousMetric(STATS_METRIC_NET_INPUT) / 1024));
   entries.emplace_back("instantaneous_output_kbps",
                        static_cast<float>(stats.GetInstantaneousMetric(STATS_METRIC_NET_OUTPUT) / 1024));
+  entries.emplace_back("rejected_connections", rejected_conns_.load());
+  entries.emplace_back("rejected_priority_connections", rejected_priority_conns_.load());
   entries.emplace_back("sync_full", stats.fullsync_count.load());
   entries.emplace_back("sync_partial_ok", stats.psync_ok_count.load());
   entries.emplace_back("sync_partial_err", stats.psync_err_count.load());

@@ -62,13 +62,6 @@ struct CuckooFilterInsertOptions {
   bool auto_create = true;
 };
 
-// Command tags recorded in WriteBatchLogData for cuckoo filter mutations.
-constexpr const char *kCFLogDataReserve = "reserve";
-constexpr const char *kCFLogDataAdd = "add";
-constexpr const char *kCFLogDataAddNx = "addnx";
-constexpr const char *kCFLogDataInsert = "insert";
-constexpr const char *kCFLogDataDel = "del";
-
 class CuckooChain : public Database {
  public:
   CuckooChain(engine::Storage *storage, const std::string &ns) : Database(storage, ns) {}
@@ -115,7 +108,7 @@ class CuckooChain : public Database {
                                                uint64_t *total_buckets);
 
   rocksdb::Status addItem(engine::Context &ctx, const Slice &user_key, const Slice &item, bool check_exists,
-                          const std::string &log_cmd, bool *added);
+                          bool *added);
 
   static rocksdb::Status tryInsertFingerprint(CuckooChainMetadata *metadata, CuckooPageCache &pages, uint64_t hash,
                                               uint8_t fingerprint, bool *inserted, bool error_on_limit = true);
@@ -126,9 +119,8 @@ class CuckooChain : public Database {
   static rocksdb::Status expandAndInsertCuckooChain(CuckooChainMetadata *metadata, CuckooPageCache &pages,
                                                     uint64_t hash, uint8_t fingerprint, bool *inserted,
                                                     bool error_on_limit);
-  rocksdb::Status commitPagesAndMetadata(engine::Context &ctx, const Slice &user_key, const std::string &ns_key,
-                                         const CuckooChainMetadata *metadata, CuckooPageCache &pages,
-                                         const std::string &command);
+  rocksdb::Status commitPagesAndMetadata(engine::Context &ctx, const std::string &ns_key,
+                                         const CuckooChainMetadata *metadata, CuckooPageCache &pages);
 };
 
 }  // namespace redis

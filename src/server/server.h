@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "cluster/cluster.h"
+#include "cluster/cluster_health.h"
 #include "cluster/replication.h"
 #include "cluster/slot_import.h"
 #include "cluster/slot_migrate.h"
@@ -205,6 +206,9 @@ class Server {
   static StatusOr<std::unique_ptr<redis::Commander>> LookupAndCreateCommand(const std::string &cmd_name);
   void AdjustOpenFilesLimit();
   void AdjustWorkerThreads();
+  // Collects the node health for CLUSTERX HEALTH without taking the works
+  // concurrency lock or accessing RocksDB.
+  ClusterHealth GetClusterHealth();
 
   Status AddMaster(const std::string &host, uint32_t port, bool force_reconnect);
   Status RemoveMaster();
@@ -484,6 +488,12 @@ class Server {
   std::vector<std::unique_ptr<WorkerThread>> worker_threads_;
   std::unique_ptr<ReplicationThread> replication_thread_;
   tbb::concurrent_queue<std::unique_ptr<WorkerThread>> recycle_worker_threads_;
+  // The health of active workers. It's guarded by a dedicated mutex instead of
+  // the works concurrency lock, so CLUSTERX HEALTH can read it at any time.
+  std::mutex worker_health_mu_;
+  std::vector<std::shared_ptr<WorkerHealth>> worker_health_;
+  void addWorkerHealth(const Worker *worker);
+  void removeWorkerHealth(const Worker *worker);
 
   // memory
   std::atomic<int64_t> memory_startup_use_ = 0;

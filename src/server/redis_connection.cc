@@ -468,9 +468,16 @@ Status Connection::ExecuteCommand(engine::Context &ctx, const std::string &cmd_n
   srv_->stats.IncrCalls(cmd_name);
 
   auto start = std::chrono::high_resolution_clock::now();
+  // Publish the start time for CLUSTERX HEALTH. ExecuteCommand is re-entered by EXEC
+  // and scripts, so only the outermost call sets and clears the start time.
+  auto &cmd_start = owner_->Health()->cmd_start;
+  bool owns_cmd_start = cmd_start.load(std::memory_order_relaxed) == 0;
+  if (owns_cmd_start) cmd_start.store(start.time_since_epoch().count(), std::memory_order_relaxed);
+
   bool is_profiling = IsProfilingEnabled(cmd_name);
   auto s = current_cmd->Execute(ctx, srv_, this, reply);
   auto end = std::chrono::high_resolution_clock::now();
+  if (owns_cmd_start) cmd_start.store(0, std::memory_order_relaxed);
   uint64_t duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
   if (is_profiling) RecordProfilingSampleIfNeed(cmd_name, duration);
 
@@ -567,6 +574,8 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     // Otherwise, we just use 'ConcurrencyGuard' to allow all workers to execute commands at the same time.
     if (is_multi_exec && !(cmd_flags & kCmdBypassMulti)) {
       // No lock guard, because 'exec' command has acquired 'WorkExclusivityGuard'
+    } else if (cmd_flags & kCmdNoConcurrencyLock) {
+      // No lock guard, lock-free commands don't access the state guarded by the lock
     } else if (cmd_flags & kCmdExclusive) {
       exclusivity = srv_->WorkExclusivityGuard();
     } else {
@@ -665,7 +674,7 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       }
 
       std::vector<GlobalIndexer::RecordResult> index_records;
-      if (!srv_->index_mgr.index_map.empty() && IsCmdForIndexing(cmd_flags, attributes->category) &&
+      if (IsCmdForIndexing(cmd_flags, attributes->category) && !srv_->index_mgr.index_map.empty() &&
           !config->cluster_enabled) {
         attributes->ForEachKeyRange(
             [&, this](const std::vector<std::string> &args, const CommandKeyRange &key_range) {

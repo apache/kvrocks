@@ -89,6 +89,11 @@ enum CommandFlags : uint64_t {
   kCmdAdmin = 1ULL << 11,
   // "skip-monitor" flag, for commands that should skip monitor feed
   kCmdSkipMonitor = 1ULL << 12,
+  // "lock-free" flag, for commands that must keep responding while other commands hold
+  // the global works concurrency lock, e.g. health probes. These commands don't take the
+  // lock at all, so they must not access RocksDB or any state guarded only by that lock.
+  // They are also exempt from CLIENT PAUSE.
+  kCmdNoConcurrencyLock = 1ULL << 13,
 };
 
 enum class CommandCategory : uint8_t {
@@ -374,6 +379,8 @@ inline uint64_t ParseCommandFlags(const std::string &description, const std::str
       flags |= kCmdBlocking;
     else if (flag == "admin")
       flags |= kCmdAdmin;
+    else if (flag == "lock-free")
+      flags |= kCmdNoConcurrencyLock;
     else {
       std::cout << fmt::format("Encountered non-existent flag '{}' in command {} in command attribute parsing", flag,
                                cmd_name)
@@ -401,6 +408,7 @@ inline std::vector<std::string> CommandAttributes::FlagsToString(uint64_t flags)
   if (flags & kCmdAuth) res.emplace_back("auth");
   if (flags & kCmdAdmin) res.emplace_back("admin");
   if (flags & kCmdSkipMonitor) res.emplace_back("skip-monitor");
+  if (flags & kCmdNoConcurrencyLock) res.emplace_back("lock-free");
 
   return res;
 }

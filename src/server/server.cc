@@ -114,6 +114,7 @@ Server::Server(engine::Storage *storage, Config *config)
       }
       INFO("[server] Listening on unix socket: {}", config->unixsocket);
     }
+    addWorkerHealth(worker.get());
     worker_threads_.emplace_back(std::make_unique<WorkerThread>(std::move(worker)));
   }
 
@@ -921,6 +922,9 @@ void Server::cron() {
       continue;
     }
 
+    // Cache the delayed write rate for CLUSTERX HEALTH, which doesn't access the DB.
+    storage->RefreshCachedDelayedWriteRate();
+
     // check every 20s (use 20s instead of 60s so that cron will execute in critical condition)
     if (counter != 0 && counter % 200 == 0) {
       auto t = static_cast<time_t>(util::GetTimeStamp());
@@ -1042,6 +1046,11 @@ bool Server::PauseConnIfNeeded(redis::Connection *conn, const std::string &cmd_n
   }
   // CLIENT subcommands (PAUSE/UNPAUSE) are exempt to avoid deadlock.
   if (util::EqualICase(cmd_name, "client")) {
+    return false;
+  }
+  // Lock-free commands (e.g. CLUSTERX HEALTH) are health probes that must keep
+  // responding while clients are paused, e.g. during a manual failover.
+  if (cmd_flags & redis::kCmdNoConcurrencyLock) {
     return false;
   }
 
@@ -2101,6 +2110,7 @@ void Server::AdjustWorkerThreads() {
 void Server::increaseWorkerThreads(size_t delta) {
   for (size_t i = 0; i < delta; i++) {
     auto worker = std::make_unique<Worker>(this, config_);
+    addWorkerHealth(worker.get());
     auto worker_thread = std::make_unique<WorkerThread>(std::move(worker));
     worker_thread->Start();
     worker_threads_.emplace_back(std::move(worker_thread));
@@ -2117,6 +2127,8 @@ void Server::decreaseWorkerThreads(size_t delta) {
     // Otherwise, the unix socket will be closed.
     auto worker_thread = std::move(worker_threads_.back());
     worker_threads_.pop_back();
+    // Retired workers are no longer counted by CLUSTERX HEALTH.
+    removeWorkerHealth(worker_thread->GetWorker());
     // Migrate connections to other workers before stopping the worker,
     // we use round-robin to choose the target worker here.
     auto connections = worker_thread->GetWorker()->GetConnections();
@@ -2128,6 +2140,47 @@ void Server::decreaseWorkerThreads(size_t delta) {
     // Don't join the worker thread here, because it may join itself.
     recycle_worker_threads_.push(std::move(worker_thread));
   }
+}
+
+void Server::addWorkerHealth(const Worker *worker) {
+  std::lock_guard<std::mutex> guard(worker_health_mu_);
+  worker_health_.emplace_back(worker->Health());
+}
+
+void Server::removeWorkerHealth(const Worker *worker) {
+  std::lock_guard<std::mutex> guard(worker_health_mu_);
+  std::erase(worker_health_, worker->Health());
+}
+
+ClusterHealth Server::GetClusterHealth() {
+  std::vector<std::shared_ptr<WorkerHealth>> workers;
+  {
+    std::lock_guard<std::mutex> guard(worker_health_mu_);
+    workers = worker_health_;
+  }
+
+  ClusterHealth health;
+  int64_t stall_threshold_ms = config_->health_worker_stall_threshold_ms;
+  int64_t now_ms = WorkerHealth::NowMs();
+  auto now = WorkerHealth::CmdClock::now();
+  health.workers_total = static_cast<int>(workers.size());
+  for (const auto &worker : workers) {
+    int64_t lag_ms = std::max<int64_t>(0, now_ms - worker->last_heartbeat_ms.load(std::memory_order_relaxed));
+    health.max_worker_heartbeat_lag_ms = std::max(health.max_worker_heartbeat_lag_ms, lag_ms);
+    if (lag_ms > stall_threshold_ms) health.workers_stalled++;
+
+    auto cmd_start = worker->cmd_start.load(std::memory_order_relaxed);
+    if (cmd_start != 0) {
+      auto start = WorkerHealth::CmdClock::time_point(WorkerHealth::CmdClock::duration(cmd_start));
+      int64_t inflight_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+      health.oldest_inflight_cmd_ms = std::max(health.oldest_inflight_cmd_ms, inflight_ms);
+    }
+  }
+  health.cluster_current_epoch = cluster->GetVersion();
+  health.loading = IsLoading();
+  health.rocksdb_write_stopped = storage->IsWriteStopped();
+  health.rocksdb_delayed_write_rate = storage->GetCachedDelayedWriteRate();
+  return health;
 }
 
 void Server::cleanupExitedWorkerThreads(bool force) {

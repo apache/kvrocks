@@ -674,6 +674,8 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       }
 
       std::vector<GlobalIndexer::RecordResult> index_records;
+      // IsCmdForIndexing must stay first: it is false for lock-free commands (they can't be
+      // writes), so they never read index_map, which is only safe under works_concurrency_rw_lock_.
       if (IsCmdForIndexing(cmd_flags, attributes->category) && !srv_->index_mgr.index_map.empty() &&
           !config->cluster_enabled) {
         attributes->ForEachKeyRange(

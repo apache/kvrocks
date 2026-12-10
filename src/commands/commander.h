@@ -96,6 +96,15 @@ enum CommandFlags : uint64_t {
   kCmdNoConcurrencyLock = 1ULL << 13,
 };
 
+// Returns an error for flag combinations that are never valid, whether the flags come
+// from the command attribute or from a flag generator.
+inline Status ValidateCommandFlags(uint64_t flags) {
+  if ((flags & kCmdWrite) && (flags & kCmdNoConcurrencyLock)) {
+    return {Status::NotOK, "flags 'write' and 'lock-free' can't be combined"};
+  }
+  return Status::OK();
+}
+
 enum class CommandCategory : uint8_t {
   Unknown = 0,
   Bit,
@@ -280,7 +289,10 @@ struct CommandAttributes {
 
   auto GenerateFlags(const std::vector<std::string> &args, const Config &config) const {
     uint64_t res = flags_;
-    if (flag_gen_) res = flag_gen_(res, args, config);
+    if (flag_gen_) {
+      res = flag_gen_(res, args, config);
+      CHECK(ValidateCommandFlags(res));
+    }
     return res;
   }
 
@@ -387,6 +399,13 @@ inline uint64_t ParseCommandFlags(const std::string &description, const std::str
                 << std::endl;
       std::abort();
     }
+  }
+
+  if (auto s = ValidateCommandFlags(flags); !s) {
+    std::cout << fmt::format("Invalid flags '{}' in command {} in command attribute parsing: {}", description, cmd_name,
+                             s.Msg())
+              << std::endl;
+    std::abort();
   }
 
   return flags;

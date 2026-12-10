@@ -1401,6 +1401,16 @@ TEST_F(RedisCuckooFilterTest, DeleteMissingItemDoesNotMutateMetadata) {
   verifyMetadata(key_, 1000, 4, 500, 2, 1, 1, 0);
 }
 
+TEST_F(RedisCuckooFilterTest, DeleteMissingKeyReturnsNotFound) {
+  // RedisBloom parity (#3845): CF.DEL on a non-existent key is a NotFound
+  // error (mapped to "Not found" by the command layer), unlike an absent
+  // item in an existing filter above, which succeeds with deleted=false.
+  bool deleted = true;
+  auto s = cuckoo_->Delete(*ctx_, key_, "item", &deleted);
+  EXPECT_TRUE(s.IsNotFound()) << s.ToString();
+  EXPECT_FALSE(deleted);
+}
+
 TEST_F(RedisCuckooFilterTest, DeleteSearchesNewestFilterFirst) {
   CuckooChainMetadata metadata;
   metadata.size = 100;

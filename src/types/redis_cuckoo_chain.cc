@@ -338,7 +338,11 @@ rocksdb::Status CuckooChain::Delete(engine::Context &ctx, const Slice &user_key,
 
   CuckooChainMetadata metadata(false);
   auto s = getCuckooChainMetadata(ctx, ns_key, &metadata);
-  if (s.IsNotFound()) return rocksdb::Status::OK();
+  // RedisBloom parity: CF.DEL on a non-existent key is an error ("Not found"),
+  // settled in #3845 (deliberately unlike HDEL/SREM, which return 0).
+  // Deleting an absent item from an existing filter still returns false below.
+  // The command layer maps this NotFound status to a clean "Not found" reply.
+  if (s.IsNotFound()) return s;
   if (!s.ok()) return s;
 
   s = validateMetadata(metadata);

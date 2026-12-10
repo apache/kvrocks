@@ -95,6 +95,9 @@ class CuckooChain : public Database {
   rocksdb::Status MExists(engine::Context &ctx, const Slice &user_key, const std::vector<std::string> &items,
                           std::vector<bool> *exists);
   // Deletes one matching fingerprint from the cuckoo filter.
+  // *deleted is false when the item is absent from an existing filter.
+  // Returns NotFound when the key does not exist (RedisBloom parity, #3845;
+  // deliberately unlike HDEL/SREM which return 0 for missing keys).
   rocksdb::Status Delete(engine::Context &ctx, const Slice &user_key, const Slice &item, bool *deleted);
 
   // Retrieves information about the cuckoo filter associated with the given key.

@@ -32,7 +32,14 @@ Status CuckooFilterCommandStatus(const rocksdb::Status &status) {
   if (status.IsInvalidArgument() && status.ToString().find(kErrMsgWrongType) != std::string::npos) {
     return {Status::RedisWrongType, "Operation against a key holding the wrong kind of value"};
   }
-  return {Status::RedisExecErr, status.ToString()};
+  // Strip RocksDB Status::ToString() prefixes (e.g. "NotFound: ", "Operation aborted: ")
+  // so internal storage details do not leak into client error replies.
+  if (status.IsNotFound()) {
+    return {Status::RedisExecErr, "Not found"};
+  }
+  // getState() holds the bare message without the ToString() code prefix.
+  std::string message = status.getState() != nullptr ? status.getState() : status.ToString();
+  return {Status::RedisExecErr, message};
 }
 
 }  // namespace
@@ -136,7 +143,9 @@ class CommandCFAdd : public Commander {
     }
 
     // Duplicate items are allowed, so successful insertions return 1.
-    *output = redis::Integer(added ? 1 : 0);
+    // RESP3 clients expect a boolean reply (RedisBloom CF.ADD parity):
+    // conn->Bool emits integer 1/0 in RESP2 and #t/#f in RESP3.
+    *output = conn->Bool(added);
     return Status::OK();
   }
 };
@@ -426,7 +435,10 @@ class CommandCFDel : public Commander {
       return CuckooFilterCommandStatus(s);
     }
 
-    *output = redis::Integer(deleted ? 1 : 0);
+    // Boolean reply: integer 1/0 in RESP2, #t/#f in RESP3 (CF.ADD/ADDNX parity).
+    // Note: CF.DEL on a missing key returns Not found (RedisBloom parity),
+    // unlike HDEL/SREM which return 0; see CuckooChain::Delete.
+    *output = conn->Bool(deleted);
     return Status::OK();
   }
 };

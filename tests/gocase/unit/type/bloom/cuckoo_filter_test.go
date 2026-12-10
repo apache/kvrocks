@@ -171,9 +171,12 @@ func TestCuckooFilter(t *testing.T) {
 	})
 
 	t.Run("Del missing key", func(t *testing.T) {
+		// RedisBloom parity (#3845): CF.DEL on a non-existent key errors with
+		// "Not found" (unlike HDEL/SREM which return 0). Deleting an absent
+		// item from an existing filter still returns 0 (see "Del basic").
 		key := "test_cuckoo_filter_del_missing"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, "item").Val())
+		require.ErrorContains(t, rdb.Do(ctx, "cf.del", key, "item").Err(), "ERR Not found")
 	})
 
 	t.Run("Del wrong type", func(t *testing.T) {
@@ -628,6 +631,8 @@ func TestCuckooFilter(t *testing.T) {
 			err = rdb.Do(ctx, "cf.addnx", key, fmt.Sprintf("item_%d", i)).Err()
 		}
 		require.ErrorContains(t, err, "filter is full")
+		// No leaked RocksDB "Operation aborted: " prefix (#3845).
+		require.NotContains(t, err.Error(), "Operation aborted:")
 	})
 
 	t.Run("CF.ADDNX preserves TTL on duplicate", func(t *testing.T) {
@@ -674,7 +679,10 @@ func TestCuckooFilterInsert(t *testing.T) {
 	t.Run("Insert NOCREATE on non-existent key returns error", func(t *testing.T) {
 		key := "test_cf_insert_nocreate_missing"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.ErrorContains(t, rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item1").Err(), "ERR NotFound:")
+		// Clean "Not found" without leaked RocksDB "NotFound: " prefix (#3845).
+		err := rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item1").Err()
+		require.ErrorContains(t, err, "ERR Not found")
+		require.NotContains(t, err.Error(), "NotFound:")
 	})
 
 	t.Run("Insert NOCREATE on existing filter succeeds", func(t *testing.T) {
@@ -832,8 +840,27 @@ func TestCuckooFilterRESP3(t *testing.T) {
 	}
 
 	key := "test_cuckoo_filter_resp3"
+	// CF.ADD is a boolean reply in RESP3 (#t), integer only in RESP2 (#3845).
 	require.NoError(t, c.WriteArgs("cf.add", key, "alpha"))
+	c.MustRead(t, "#t")
+
+	// CF.COUNT stays an integer in RESP3.
+	require.NoError(t, c.WriteArgs("cf.count", key, "alpha"))
 	c.MustRead(t, ":1")
+
+	// CF.DEL is a boolean reply in RESP3 (#3845).
+	require.NoError(t, c.WriteArgs("cf.del", key, "alpha"))
+	c.MustRead(t, "#t")
+	require.NoError(t, c.WriteArgs("cf.del", key, "alpha"))
+	c.MustRead(t, "#f")
+
+	// CF.DEL on a missing key errors (RedisBloom parity, #3845).
+	require.NoError(t, c.WriteArgs("cf.del", "test_cuckoo_filter_resp3_missing", "alpha"))
+	c.MustRead(t, "-ERR Not found")
+
+	// CF.INFO on a missing key is a clean "Not found" (no RocksDB prefix).
+	require.NoError(t, c.WriteArgs("cf.info", "test_cuckoo_filter_resp3_missing"))
+	c.MustRead(t, "-ERR Not found")
 
 	require.NoError(t, c.WriteArgs("cf.exists", key, "alpha"))
 	c.MustRead(t, "#t")
@@ -846,10 +873,14 @@ func TestCuckooFilterRESP3(t *testing.T) {
 	c.MustRead(t, "#t")
 	c.MustRead(t, "#f")
 
-	require.NoError(t, c.WriteArgs("cf.addnx", key, "gamma"))
+	require.NoError(t, c.WriteArgs("cf.addnx", key, "alpha"))
 	c.MustRead(t, "#t")
-	require.NoError(t, c.WriteArgs("cf.addnx", key, "gamma"))
+	require.NoError(t, c.WriteArgs("cf.addnx", key, "alpha"))
 	c.MustRead(t, "#f")
+
+	// CF.INFO map header on an existing key.
+	require.NoError(t, c.WriteArgs("cf.info", key))
+	c.MustRead(t, "%8")
 }
 
 func TestCuckooFilterInsertRESP3(t *testing.T) {

@@ -287,3 +287,59 @@ func TestClusterXHealthWithoutCluster(t *testing.T) {
 		require.ErrorContains(t, nsClient.Do(ctx, "CLUSTERX", "HEALTH").Err(), "admin permission")
 	})
 }
+
+func TestClusterXHealthOnStaleReplica(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	master := util.StartServer(t, map[string]string{"cluster-enabled": "yes"})
+	masterClosed := false
+	defer func() {
+		if !masterClosed {
+			master.Close()
+		}
+	}()
+	masterClient := master.NewClient()
+	defer func() { require.NoError(t, masterClient.Close()) }()
+	masterID := "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx01"
+	require.NoError(t, masterClient.Do(ctx, "clusterx", "SETNODEID", masterID).Err())
+
+	replica := util.StartServer(t, map[string]string{"cluster-enabled": "yes", "slave-serve-stale-data": "no"})
+	defer replica.Close()
+	replicaClient := replica.NewClientWithOption(&redis.Options{PoolSize: 1})
+	defer func() { require.NoError(t, replicaClient.Close()) }()
+	replicaID := "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx02"
+	require.NoError(t, replicaClient.Do(ctx, "clusterx", "SETNODEID", replicaID).Err())
+
+	clusterNodes := fmt.Sprintf("%s %s %d master - 0-16383\n", masterID, master.Host(), master.Port())
+	clusterNodes += fmt.Sprintf("%s %s %d slave %s", replicaID, replica.Host(), replica.Port(), masterID)
+	require.NoError(t, masterClient.Do(ctx, "clusterx", "SETNODES", clusterNodes, "1").Err())
+	require.NoError(t, replicaClient.Do(ctx, "clusterx", "SETNODES", clusterNodes, "1").Err())
+
+	require.Eventually(t, func() bool {
+		return util.FindInfoEntry(replicaClient, "master_link_status") == "up"
+	}, 10*time.Second, 100*time.Millisecond)
+	require.NoError(t, replicaClient.ClusterInfo(ctx).Err())
+
+	master.Close()
+	masterClosed = true
+
+	t.Run("CLUSTER INFO is refused while the master link is down", func(t *testing.T) {
+		require.Eventually(t, func() bool {
+			err := replicaClient.ClusterInfo(ctx).Err()
+			return err != nil && strings.HasPrefix(err.Error(), "MASTERDOWN")
+		}, 10*time.Second, 100*time.Millisecond)
+		require.Equal(t, "down", util.FindInfoEntry(replicaClient, "master_link_status"))
+	})
+
+	t.Run("CLUSTERX HEALTH still answers while the master link is down", func(t *testing.T) {
+		reply, err := probeClusterHealth(replica)
+		require.NoError(t, err)
+		health := parseClusterHealth(t, reply)
+		require.EqualValues(t, 1, health.values["cluster_current_epoch"])
+
+		reply, err = replicaClient.Do(ctx, "CLUSTERX", "HEALTH").Text()
+		require.NoError(t, err)
+		require.Contains(t, reply, "cluster_current_epoch:1\r\n")
+	})
+}

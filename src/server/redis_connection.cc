@@ -464,7 +464,7 @@ void Connection::RecordProfilingSampleIfNeed(const std::string &cmd, uint64_t du
 
 Status Connection::ExecuteCommand(engine::Context &ctx, const std::string &cmd_name,
                                   const std::vector<std::string> &cmd_tokens, Commander *current_cmd,
-                                  std::string *reply) {
+                                  uint64_t cmd_flags, std::string *reply) {
   srv_->stats.IncrCalls(cmd_name);
 
   auto start = std::chrono::high_resolution_clock::now();
@@ -474,7 +474,9 @@ Status Connection::ExecuteCommand(engine::Context &ctx, const std::string &cmd_n
   bool owns_cmd_start = cmd_start.load(std::memory_order_relaxed) == 0;
   if (owns_cmd_start) cmd_start.store(start.time_since_epoch().count(), std::memory_order_relaxed);
 
-  bool is_profiling = IsProfilingEnabled(cmd_name);
+  // Lock-free commands don't touch RocksDB, and IsProfilingEnabled reads config that
+  // CONFIG SET changes under the exclusive lock.
+  bool is_profiling = !(cmd_flags & kCmdNoConcurrencyLock) && IsProfilingEnabled(cmd_name);
   auto s = current_cmd->Execute(ctx, srv_, this, reply);
   auto end = std::chrono::high_resolution_clock::now();
   if (owns_cmd_start) cmd_start.store(0, std::memory_order_relaxed);
@@ -625,7 +627,9 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       continue;
     }
 
-    if (config->slave_readonly && srv_->IsSlave() && (cmd_flags & kCmdWrite)) {
+    // Lock-free commands are never writes, so the write check must stay first: IsSlave()
+    // reads master_host_, which is only safe under works_concurrency_rw_lock_.
+    if ((cmd_flags & kCmdWrite) && config->slave_readonly && srv_->IsSlave()) {
       Reply(redis::Error({Status::RedisReadOnly, "You can't write against a read only slave."}));
       continue;
     }
@@ -635,8 +639,11 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       continue;
     }
 
-    if (!config->slave_serve_stale_data && srv_->IsSlave() && !IsCmdAllowedInStaleData(cmd_name) &&
-        srv_->GetReplicationState() != kReplConnected) {
+    // Lock-free commands are allowed on a stale replica, as INFO is. The flag must be tested
+    // first: IsSlave() reads master_host_ without the lock, and GetReplicationState() takes
+    // slaveof_mu_, which AddMaster() holds while it restarts the replication thread.
+    if (!(cmd_flags & kCmdNoConcurrencyLock) && !config->slave_serve_stale_data && srv_->IsSlave() &&
+        !IsCmdAllowedInStaleData(cmd_name) && srv_->GetReplicationState() != kReplConnected) {
       Reply(redis::Error({Status::RedisMasterDown,
                           "Link with MASTER is down "
                           "and slave-serve-stale-data is set to 'no'."}));
@@ -694,7 +701,7 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
             cmd_tokens);
       }
 
-      s = ExecuteCommand(ctx, cmd_name, cmd_tokens, current_cmd.get(), &reply);
+      s = ExecuteCommand(ctx, cmd_name, cmd_tokens, current_cmd.get(), cmd_flags, &reply);
       for (const auto &record : index_records) {
         auto s = GlobalIndexer::Update(ctx, record);
         if (!s.IsOK() && !s.Is<Status::TypeMismatched>()) {
@@ -710,7 +717,9 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       queueOrPublishKeyspaceEvents(std::move(keyspace_events));
     }
 
-    if (!(cmd_flags & redis::kCmdSkipMonitor)) {
+    // Lock-free commands aren't fed to MONITOR: FeedMonitorConns iterates worker_threads_,
+    // which CONFIG SET workers changes under the exclusive lock.
+    if (!(cmd_flags & (redis::kCmdSkipMonitor | redis::kCmdNoConcurrencyLock))) {
       srv_->FeedMonitorConns(this, cmd_tokens);
     }
 

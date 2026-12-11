@@ -287,6 +287,11 @@ void Connection::DisableFlag(Flag flag) { flags_ &= (~flag); }
 bool Connection::IsFlagEnabled(Flag flag) const { return (flags_ & flag) > 0; }
 
 bool Connection::CanMigrate() const {
+#ifdef ENABLE_OPENSSL
+  // bufferevent_base_set() only supports socket bufferevents, so a TLS connection
+  // can't be moved to another event loop. It stays with its worker instead.
+  if (bufferevent_openssl_get_ssl(bev_) != nullptr) return false;
+#endif
   return !is_running_                                            // reading or writing
          && !IsFlagEnabled(redis::Connection::kCloseAfterReply)  // close after reply
          && !IsFlagEnabled(redis::Connection::kCloseAsync)  // async close might be pending on the current event base

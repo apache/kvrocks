@@ -73,7 +73,7 @@ Status Parser::parseSimpleKV(const Slice &ns_key, const Slice &value, uint64_t e
   if (!s.IsOK()) return s;
 
   if (expire > 0) {
-    command = redis::ArrayOfBulkStrings({"EXPIREAT", user_key, std::to_string(expire / 1000)});
+    command = redis::ArrayOfBulkStrings({"PEXPIREAT", user_key, std::to_string(expire)});
     s = writer_->Write(ns, {command});
   }
 
@@ -159,9 +159,9 @@ Status Parser::parseComplexKV(const Slice &ns_key, const Metadata &metadata, con
   }
 
   if (metadata.expire > 0) {
-    auto output = redis::ArrayOfBulkStrings({"EXPIREAT", user_key, std::to_string(metadata.expire / 1000)});
+    auto output = redis::ArrayOfBulkStrings({"PEXPIREAT", user_key, std::to_string(metadata.expire)});
     Status s = writer_->Write(ns, {output});
-    if (!s.IsOK()) return s.Prefixed("failed to write the EXPIREAT command to AOF");
+    if (!s.IsOK()) return s.Prefixed("failed to write the PEXPIREAT command to AOF");
   }
 
   return Status::OK();

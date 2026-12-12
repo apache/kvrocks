@@ -49,7 +49,7 @@ func TestCuckooFilter(t *testing.T) {
 		require.NoError(t, rdb.Del(ctx, key).Err())
 		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "item").Val())
 		require.Equal(t, "MBbloomCF", rdb.Type(ctx, key).Val())
-		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", key, "1000").Err(), "already exists")
+		require.EqualError(t, rdb.Do(ctx, "cf.reserve", key, "1000").Err(), "ERR the key already exists")
 	})
 
 	t.Run("Wrong type", func(t *testing.T) {
@@ -117,7 +117,7 @@ func TestCuckooFilter(t *testing.T) {
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_str", "abc").Err(), "invalid capacity")
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_neg", "-1").Err(), "invalid capacity")
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_zero", "0").Err(), "capacity must be larger than 0")
-		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_one", "1").Err(), "capacity must be at least 2")
+		require.EqualError(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_one", "1").Err(), "ERR capacity must be at least 2")
 	})
 
 	t.Run("Reserve invalid bucket size", func(t *testing.T) {
@@ -272,7 +272,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 100; i++ {
 			result := rdb.Do(ctx, "cf.add", key, fmt.Sprintf("full_item_%d", i))
 			if result.Err() != nil {
-				require.ErrorContains(t, result.Err(), "filter is full")
+				require.EqualError(t, result.Err(), "ERR filter is full")
 				full = true
 				break
 			}
@@ -627,7 +627,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 100 && err == nil; i++ {
 			err = rdb.Do(ctx, "cf.addnx", key, fmt.Sprintf("item_%d", i)).Err()
 		}
-		require.ErrorContains(t, err, "filter is full")
+		require.EqualError(t, err, "ERR filter is full")
 	})
 
 	t.Run("CF.ADDNX preserves TTL on duplicate", func(t *testing.T) {
@@ -674,7 +674,7 @@ func TestCuckooFilterInsert(t *testing.T) {
 	t.Run("Insert NOCREATE on non-existent key returns error", func(t *testing.T) {
 		key := "test_cf_insert_nocreate_missing"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.ErrorContains(t, rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item1").Err(), "ERR NotFound:")
+		require.EqualError(t, rdb.Do(ctx, "cf.insert", key, "NOCREATE", "ITEMS", "item1").Err(), "ERR Not found")
 	})
 
 	t.Run("Insert NOCREATE on existing filter succeeds", func(t *testing.T) {

@@ -29,32 +29,25 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "storage/storage.h"
 
 namespace redis {
 
-struct CuckooDumpPayload {
-  class Builder {
-   public:
-    explicit Builder(uint32_t page_index, std::string *output);
+class CuckooDumpPayload {
+ public:
+  CuckooDumpPayload();
 
-    void AppendPage(const rocksdb::Slice &page);
-    rocksdb::Status AppendSkippedPageIndex(size_t page_index);
-    void Encode();
+  void Reserve(size_t size) { data_.reserve(size); }
+  // Appends one existing page as [filter index][page index][page bytes].
+  void AppendPage(uint16_t filter_index, uint32_t page_index, const rocksdb::Slice &page);
+  const std::string &Data() const { return data_; }
+  std::string Take() { return std::move(data_); }
 
-    static rocksdb::Status Decode(const rocksdb::Slice &payload, CuckooDumpPayload *decoded);
-
-   private:
-    uint32_t page_index_;
-    std::string *output_ = nullptr;
-    std::vector<uint32_t> skipped_page_indexes_;
-  };
-
-  rocksdb::Slice page_bytes;
-  uint32_t page_index = 0;
-  std::vector<uint32_t> skipped_page_indexes;
+ private:
+  std::string data_;
 };
 
 class CuckooPageCache {
@@ -97,7 +90,7 @@ class CuckooPageCache {
   rocksdb::Status SetBucketSlotWithUndo(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
                                         uint32_t slot_idx, uint8_t fingerprint, SlotMutation *mutation);
   rocksdb::Status RestoreBucketSlot(const SlotMutation &mutation);
-  rocksdb::Status ScanPageBytes(const std::vector<DumpPageRange> &ranges, uint32_t first_page_index, std::string *data);
+  rocksdb::Status ScanPageBytes(const std::vector<DumpPageRange> &ranges, std::string *data);
   rocksdb::Status WriteBackDirtyPages(rocksdb::WriteBatchBase *batch);
 
   void DiscardCleanPages();
@@ -128,19 +121,13 @@ class CuckooPageCache {
     uint32_t expected_page_size = 0;
   };
 
-  struct PageRead {
-    BucketLocation location;
-    uint32_t page_index = 0;
-  };
-
   rocksdb::Status resolveBucketLocation(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
                                         BucketLocation *location) const;
   rocksdb::Status ensureBucketLoaded(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
                                      BucketRef *bucket);
   rocksdb::Status loadPage(const BucketLocation &location, PageEntry **page);
   rocksdb::Status loadPages(const std::vector<BucketLocation> &locations);
-  rocksdb::Status batchGetPageBytes(const std::vector<PageRead> &reads, size_t start, size_t count,
-                                    CuckooDumpPayload::Builder *builder);
+  rocksdb::Status scanPageRange(const DumpPageRange &range, uint32_t buckets_per_page, CuckooDumpPayload *payload);
   PageEntry *cachePage(const std::string &page_key, PageEntry &&page);
   void markDirty(PageEntry *page);
   static rocksdb::Status normalizePage(const rocksdb::Status &status, uint32_t expected_size, PageEntry *page);

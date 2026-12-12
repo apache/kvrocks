@@ -33,6 +33,8 @@ namespace redis {
 namespace {
 
 void EncodeDumpHeader(const CuckooChainMetadata &metadata, std::string *output) {
+  output->append(kCuckooFilterDumpMagic.data(), kCuckooFilterDumpMagic.size());
+  PutFixed8(output, kCuckooFilterDumpFormatVersion);
   PutFixed64(output, metadata.size);
   PutFixed64(output, metadata.num_deleted_items);
   PutFixed16(output, metadata.n_filters);
@@ -41,20 +43,6 @@ void EncodeDumpHeader(const CuckooChainMetadata &metadata, std::string *output) 
   PutFixed16(output, metadata.expansion);
   PutFixed64(output, metadata.base_capacity);
   PutFixed32(output, metadata.page_size);
-}
-
-rocksdb::Status DecodeDumpHeader(rocksdb::Slice input, CuckooChainMetadata *metadata) {
-  constexpr size_t kDumpHeaderSize = sizeof(uint64_t) * 3 + sizeof(uint32_t) + sizeof(uint16_t) * 3 + sizeof(uint8_t);
-  if (input.size() != kDumpHeaderSize) {
-    return rocksdb::Status::InvalidArgument("invalid cuckoo filter dump header size");
-  }
-  if (!GetFixed64(&input, &metadata->size) || !GetFixed64(&input, &metadata->num_deleted_items) ||
-      !GetFixed16(&input, &metadata->n_filters) || !GetFixed8(&input, &metadata->bucket_size) ||
-      !GetFixed16(&input, &metadata->max_iterations) || !GetFixed16(&input, &metadata->expansion) ||
-      !GetFixed64(&input, &metadata->base_capacity) || !GetFixed32(&input, &metadata->page_size) || !input.empty()) {
-    return rocksdb::Status::InvalidArgument("invalid cuckoo filter dump header");
-  }
-  return rocksdb::Status::OK();
 }
 
 }  // namespace
@@ -648,7 +636,8 @@ rocksdb::Status CuckooChain::ScanDump(engine::Context &ctx, const Slice &user_ke
     return rocksdb::Status::OK();
   }
 
-  if (metadata.page_size > kCuckooFilterMaxScanDumpSize - 2 * sizeof(uint32_t)) {
+  if (metadata.page_size >
+      kCuckooFilterMaxScanDumpSize - kCuckooFilterDumpPayloadHeaderSize - kCuckooFilterDumpPageHeaderSize) {
     return rocksdb::Status::InvalidArgument("cuckoo filter page size exceeds scan dump limit");
   }
 
@@ -679,8 +668,8 @@ rocksdb::Status CuckooChain::ScanDump(engine::Context &ctx, const Slice &user_ke
     return rocksdb::Status::OK();
   }
 
-  const uint32_t page_payload_size = std::max<uint32_t>(metadata.page_size, sizeof(uint32_t));
-  const uint32_t max_pages = (kCuckooFilterMaxScanDumpSize - sizeof(uint32_t) * 2) / page_payload_size;
+  const uint32_t page_payload_size = metadata.page_size + kCuckooFilterDumpPageHeaderSize;
+  const uint32_t max_pages = (kCuckooFilterMaxScanDumpSize - kCuckooFilterDumpPayloadHeaderSize) / page_payload_size;
   std::vector<CuckooPageCache::DumpPageRange> ranges;
   uint32_t pages_to_read = 0;
   while (filter_index < metadata.n_filters && pages_to_read < max_pages) {
@@ -700,7 +689,7 @@ rocksdb::Status CuckooChain::ScanDump(engine::Context &ctx, const Slice &user_ke
 
   CuckooPageCache pages(storage_, ctx, ns_key, storage_->IsSlotIdEncoded(), metadata.version, metadata.bucket_size,
                         metadata.page_size);
-  s = pages.ScanPageBytes(ranges, first_page_index, data);
+  s = pages.ScanPageBytes(ranges, data);
   if (!s.ok()) return s;
   *next_iterator = iterator + pages_to_read;
   *has_data = true;

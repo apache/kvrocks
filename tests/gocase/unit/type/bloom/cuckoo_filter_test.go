@@ -642,19 +642,12 @@ func TestCuckooFilter(t *testing.T) {
 		require.LessOrEqual(t, ttl, 1000*time.Second)
 	})
 
-	decodeDumpChunk := func(chunk string) (uint32, []byte, []uint32) {
+	decodeDumpChunk := func(chunk string) []byte {
 		raw := []byte(chunk)
-		require.GreaterOrEqual(t, len(raw), 2*4)
-		skippedCount := binary.BigEndian.Uint32(raw[len(raw)-8 : len(raw)-4])
-		pageIndex := binary.BigEndian.Uint32(raw[len(raw)-4:])
-		metadataSize := len(raw) - 8
-		require.LessOrEqual(t, uint64(skippedCount)*4, uint64(metadataSize))
-		pageBytesSize := len(raw) - 8 - int(skippedCount)*4
-		skipped := make([]uint32, skippedCount)
-		for i := range skipped {
-			skipped[i] = binary.BigEndian.Uint32(raw[pageBytesSize+i*4 : pageBytesSize+(i+1)*4])
-		}
-		return pageIndex, raw[:pageBytesSize], skipped
+		require.GreaterOrEqual(t, len(raw), len("KVCF")+1+2+4)
+		require.Equal(t, []byte("KVCF"), raw[:4])
+		require.Equal(t, byte(1), raw[4])
+		return raw[5:]
 	}
 
 	t.Run("CF.SCANDUMP validate input", func(t *testing.T) {
@@ -685,10 +678,12 @@ func TestCuckooFilter(t *testing.T) {
 		require.Equal(t, int64(1), headerValues[0])
 		header, ok := headerValues[1].(string)
 		require.True(t, ok)
-		require.Len(t, header, 35)
-		require.Equal(t, uint64(1), binary.BigEndian.Uint64([]byte(header[0:8])))
-		require.Equal(t, uint16(1), binary.BigEndian.Uint16([]byte(header[16:18])))
-		require.Equal(t, byte(5), header[18])
+		require.Len(t, header, 40)
+		require.Equal(t, "KVCF", header[:4])
+		require.Equal(t, byte(1), header[4])
+		require.Equal(t, uint64(1), binary.BigEndian.Uint64([]byte(header[5:13])))
+		require.Equal(t, uint16(1), binary.BigEndian.Uint16([]byte(header[21:23])))
+		require.Equal(t, byte(5), header[23])
 	})
 
 	t.Run("CF.SCANDUMP iterates over populated filter data", func(t *testing.T) {
@@ -717,9 +712,7 @@ func TestCuckooFilter(t *testing.T) {
 			require.True(t, ok)
 			require.NotEmpty(t, chunk)
 			require.LessOrEqual(t, len(chunk), 16*1024*1024)
-			pageIndex, pageBytes, skipped := decodeDumpChunk(chunk)
-			require.Equal(t, uint32(chunkStart-1), pageIndex)
-			require.LessOrEqual(t, uint64(len(skipped)), uint64(iterator-chunkStart))
+			pageBytes := decodeDumpChunk(chunk)
 			pageCount += uint32(iterator - chunkStart)
 			dump = append(dump, pageBytes...)
 		}

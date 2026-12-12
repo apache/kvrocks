@@ -454,7 +454,7 @@ class CommandCFScanDump : public Commander {
     bool has_data = false;
     auto s = cuckoo_db.ScanDump(ctx, args_[1], iterator_, &next_iterator, &data, &has_data);
     if (!s.ok()) {
-      return {Status::RedisExecErr, s.ToString()};
+      return CuckooFilterCommandStatus(s);
     }
 
     *output = redis::MultiLen(2);

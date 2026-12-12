@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,11 @@ constexpr uint64_t kCuckooFilterFingerprintModulus = 255;
 constexpr uint64_t kCuckooFilterAltHashMultiplier = 0x5bd1e995ULL;
 constexpr uint8_t kEmptyCuckooFingerprint = 0;
 constexpr size_t kCuckooFilterMaxScanDumpSize = 16 * 1024 * 1024;
+constexpr std::string_view kCuckooFilterDumpMagic = "KVCF";
+constexpr uint8_t kCuckooFilterDumpFormatVersion = 1;
+constexpr size_t kCuckooFilterDumpPayloadHeaderSize =
+    kCuckooFilterDumpMagic.size() + sizeof(kCuckooFilterDumpFormatVersion);
+constexpr size_t kCuckooFilterDumpPageHeaderSize = sizeof(uint16_t) + sizeof(uint32_t);
 
 // Cuckoo filter implementation from the paper:
 // "Cuckoo Filter: Practically Better Than Bloom" by Fan et al.

@@ -833,7 +833,7 @@ func TestCuckooFilterRESP3(t *testing.T) {
 
 	key := "test_cuckoo_filter_resp3"
 	require.NoError(t, c.WriteArgs("cf.add", key, "alpha"))
-	c.MustRead(t, ":1")
+	c.MustRead(t, "#t")
 
 	require.NoError(t, c.WriteArgs("cf.exists", key, "alpha"))
 	c.MustRead(t, "#t")
@@ -850,6 +850,27 @@ func TestCuckooFilterRESP3(t *testing.T) {
 	c.MustRead(t, "#t")
 	require.NoError(t, c.WriteArgs("cf.addnx", key, "gamma"))
 	c.MustRead(t, "#f")
+
+	require.NoError(t, c.WriteArgs("cf.count", key, "alpha"))
+	c.MustRead(t, ":1")
+
+	require.NoError(t, c.WriteArgs("cf.del", key, "alpha"))
+	c.MustRead(t, "#t")
+	require.NoError(t, c.WriteArgs("cf.del", key, "alpha"))
+	c.MustRead(t, "#f")
+
+	require.NoError(t, c.WriteArgs("cf.count", key, "alpha"))
+	c.MustRead(t, ":0")
+
+	require.NoError(t, c.WriteArgs("cf.info", key))
+	c.MustRead(t, "%8")
+	for _, field := range []string{
+		"Size", "Number of buckets", "Number of filters", "Number of items inserted",
+		"Number of items deleted", "Bucket size", "Expansion rate", "Max iterations",
+	} {
+		c.MustRead(t, "+"+field)
+		c.MustMatch(t, `^:\d+$`)
+	}
 }
 
 func TestCuckooFilterInsertRESP3(t *testing.T) {

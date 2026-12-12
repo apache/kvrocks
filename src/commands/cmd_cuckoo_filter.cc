@@ -135,8 +135,7 @@ class CommandCFAdd : public Commander {
       return CuckooFilterCommandStatus(s);
     }
 
-    // Duplicate items are allowed, so successful insertions return 1.
-    *output = redis::Integer(added ? 1 : 0);
+    *output = conn->Bool(added);
     return Status::OK();
   }
 };
@@ -426,7 +425,7 @@ class CommandCFDel : public Commander {
       return CuckooFilterCommandStatus(s);
     }
 
-    *output = redis::Integer(deleted ? 1 : 0);
+    *output = conn->Bool(deleted);
     return Status::OK();
   }
 };

@@ -76,9 +76,49 @@ const int64_t kIORateLimitMaxMb = 1024000;
 
 using rocksdb::Slice;
 
-Storage::Storage(Config *config)
+std::string ParentDirPath(const std::string &path) {
+  std::string normalized = path;
+  while (normalized.size() > 1 && normalized.back() == '/') {
+    normalized.pop_back();
+  }
+  auto pos = normalized.rfind('/');
+  if (pos == std::string::npos) {
+    return ".";
+  }
+  return pos == 0 ? "/" : normalized.substr(0, pos);
+}
+
+Status FsyncDirectory(rocksdb::Env *env, const std::string &dir) {
+  std::unique_ptr<rocksdb::Directory> dir_obj;
+  auto s = env->NewDirectory(dir, &dir_obj);
+  if (!s.ok()) {
+    return {Status::NotOK, fmt::format("unable to open directory '{}' for fsync. Error: {}", dir, s.ToString())};
+  }
+  s = dir_obj->Fsync();
+  if (!s.ok()) {
+    return {Status::NotOK, fmt::format("unable to fsync directory '{}'. Error: {}", dir, s.ToString())};
+  }
+  s = dir_obj->Close();
+  if (!s.ok() && !s.IsNotSupported()) {
+    return {Status::NotOK, fmt::format("unable to close directory '{}'. Error: {}", dir, s.ToString())};
+  }
+  return Status::OK();
+}
+
+Status CreateDirAndSyncParent(rocksdb::Env *env, const std::string &dir) {
+  bool existed = env->FileExists(dir).ok();
+  if (auto s = env->CreateDirIfMissing(dir); !s.ok()) {
+    return {Status::NotOK, s.ToString()};
+  }
+  if (!existed) {
+    return FsyncDirectory(env, ParentDirPath(dir));
+  }
+  return Status::OK();
+}
+
+Storage::Storage(Config *config, rocksdb::Env *env)
     : backup_creating_time_secs_(util::GetTimeStamp<std::chrono::seconds>()),
-      env_(rocksdb::Env::Default()),
+      env_(env ? env : rocksdb::Env::Default()),
       config_(config),
       lock_mgr_(16),
       db_stats_(std::make_unique<DBStats>()) {
@@ -532,6 +572,38 @@ Status Storage::RestoreFromCheckpoint() {
     }
     return {Status::NotOK, fmt::format("Failed to rename checkpoint directory '{}' to '{}'. Error: {}", checkpoint_dir,
                                        config_->db_dir, s.ToString())};
+  }
+
+  auto restore_previous_db = [this, &checkpoint_dir, &tmp_dir]() {
+    env_->RenameFile(config_->db_dir, checkpoint_dir);
+    env_->RenameFile(tmp_dir, config_->db_dir);
+    if (auto s1 = Open(); !s1.IsOK()) {
+      ERROR("[storage] Failed to reopen database. Error: {}", s1.Msg());
+    }
+  };
+
+  // Persist the checkpoint directory and renamed parent entries before Open() updates
+  // CURRENT/MANIFEST and before destroying the previous database in tmp_dir.
+  if (auto fs = FsyncDirectory(env_, config_->db_dir); !fs.IsOK()) {
+    WARN("[storage] Failed to fsync restored database directory '{}': {}", config_->db_dir, fs.Msg());
+    restore_previous_db();
+    return fs;
+  }
+  auto db_parent_dir = ParentDirPath(config_->db_dir);
+  if (auto fs = FsyncDirectory(env_, db_parent_dir); !fs.IsOK()) {
+    WARN("[storage] Failed to fsync parent directory '{}' of database '{}': {}", db_parent_dir, config_->db_dir,
+         fs.Msg());
+    restore_previous_db();
+    return fs;
+  }
+  auto checkpoint_parent_dir = ParentDirPath(checkpoint_dir);
+  if (checkpoint_parent_dir != db_parent_dir) {
+    if (auto fs = FsyncDirectory(env_, checkpoint_parent_dir); !fs.IsOK()) {
+      WARN("[storage] Failed to fsync parent directory '{}' of checkpoint '{}': {}", checkpoint_parent_dir,
+           checkpoint_dir, fs.Msg());
+      restore_previous_db();
+      return fs;
+    }
   }
 
   // Open the new database, restore if replica fails to open
@@ -1332,9 +1404,20 @@ Status Storage::ReplDataManager::ParseMetaAndSave(Storage *storage, rocksdb::Bac
 
   // Save the meta to tmp file
   auto wf = NewTmpFile(storage, storage->config_->backup_sync_dir, meta_file);
+  if (!wf) {
+    return {Status::NotOK, fmt::format("unable to create tmp file '{}'", meta_file)};
+  }
   auto data = evbuffer_pullup(evbuf, -1);
-  wf->Append(rocksdb::Slice(reinterpret_cast<char *>(data), evbuffer_get_length(evbuf)));
-  wf->Close();
+  if (auto s = wf->Append(rocksdb::Slice(reinterpret_cast<char *>(data), evbuffer_get_length(evbuf))); !s.ok()) {
+    return {Status::NotOK, fmt::format("unable to append meta file '{}'. Error: {}", meta_file, s.ToString())};
+  }
+  if (auto s = wf->Fsync(); !s.ok()) {
+    return {Status::NotOK, fmt::format("unable to fsync meta file '{}'. Error: {}", meta_file, s.ToString())};
+  }
+  if (auto s = wf->Close(); !s.ok()) {
+    return {Status::NotOK, fmt::format("unable to close meta file '{}'. Error: {}", meta_file, s.ToString())};
+  }
+  wf.reset();
 
   // timestamp;
   UniqueEvbufReadln line(evbuf, EVBUFFER_EOL_LF);
@@ -1378,20 +1461,23 @@ Status Storage::ReplDataManager::ParseMetaAndSave(Storage *storage, rocksdb::Bac
 }
 
 Status MkdirRecursively(rocksdb::Env *env, const std::string &dir) {
-  if (env->CreateDirIfMissing(dir).ok()) return Status::OK();
+  if (env->FileExists(dir).ok()) return Status::OK();
 
   std::string parent;
   for (auto pos = dir.find('/', 1); pos != std::string::npos; pos = dir.find('/', pos + 1)) {
     parent = dir.substr(0, pos);
-    if (auto s = env->CreateDirIfMissing(parent); !s.ok()) {
-      ERROR("[storage] Failed to create directory '{}' recursively. Error: {}", parent, s.ToString());
+    if (auto s = CreateDirAndSyncParent(env, parent); !s.IsOK()) {
+      ERROR("[storage] Failed to create directory '{}' recursively. Error: {}", parent, s.Msg());
       return {Status::NotOK};
     }
   }
 
-  if (env->CreateDirIfMissing(dir).ok()) return Status::OK();
+  if (auto s = CreateDirAndSyncParent(env, dir); !s.IsOK()) {
+    ERROR("[storage] Failed to create directory '{}'. Error: {}", dir, s.Msg());
+    return {Status::NotOK};
+  }
 
-  return {Status::NotOK};
+  return Status::OK();
 }
 
 std::unique_ptr<rocksdb::WritableFile> Storage::ReplDataManager::NewTmpFile(Storage *storage, const std::string &dir,
@@ -1424,6 +1510,22 @@ std::unique_ptr<rocksdb::WritableFile> Storage::ReplDataManager::NewTmpFile(Stor
   return wf;
 }
 
+Status Storage::ReplDataManager::CommitTmpFile(Storage *storage, const std::string &dir,
+                                               const std::string &repl_file,
+                                               std::unique_ptr<rocksdb::WritableFile> tmp_file) {
+  if (!tmp_file) {
+    return {Status::NotOK, fmt::format("unable to commit null tmp file for '{}'", repl_file)};
+  }
+  if (auto s = tmp_file->Fsync(); !s.ok()) {
+    return {Status::NotOK, fmt::format("unable to fsync tmp file '{}'. Error: {}", repl_file, s.ToString())};
+  }
+  if (auto s = tmp_file->Close(); !s.ok()) {
+    return {Status::NotOK, fmt::format("unable to close tmp file '{}'. Error: {}", repl_file, s.ToString())};
+  }
+  tmp_file.reset();
+  return SwapTmpFile(storage, dir, repl_file);
+}
+
 Status Storage::ReplDataManager::SwapTmpFile(Storage *storage, const std::string &dir, const std::string &repl_file) {
   if (auto s = ValidateReplFileName(repl_file); !s.IsOK()) {
     return s;
@@ -1437,7 +1539,7 @@ Status Storage::ReplDataManager::SwapTmpFile(Storage *storage, const std::string
     return {Status::NotOK, fmt::format("unable to rename '{}' to '{}'. Error: {}", tmp_file, orig_file, s.ToString())};
   }
 
-  return Status::OK();
+  return FsyncDirectory(storage->env_, ParentDirPath(orig_file));
 }
 
 bool Storage::ReplDataManager::FileExists(Storage *storage, const std::string &dir, const std::string &repl_file,

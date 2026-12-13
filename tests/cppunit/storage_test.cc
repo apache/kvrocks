@@ -21,12 +21,16 @@
 #include <common/rocksdb_crc32c.h>
 #include <config/config.h>
 #include <gtest/gtest.h>
+#include <rocksdb/env.h>
+#include <rocksdb/utilities/checkpoint.h>
 #include <status.h>
 #include <storage/storage.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -380,4 +384,228 @@ TEST(Storage, ReplDataManagerFileExistsCRC) {
     std::string file_name = "large_file";
     EXPECT_TRUE(engine::Storage::ReplDataManager::FileExists(storage.get(), test_dir + "/sync", file_name, 0));
   }
+}
+
+namespace {
+
+class RecordingSyncEnv : public rocksdb::EnvWrapper {
+ public:
+  explicit RecordingSyncEnv(rocksdb::Env *base) : rocksdb::EnvWrapper(base) {}
+
+  rocksdb::Status NewWritableFile(const std::string &fname, std::unique_ptr<rocksdb::WritableFile> *result,
+                                  const rocksdb::EnvOptions &options) override {
+    std::unique_ptr<rocksdb::WritableFile> inner;
+    auto s = target()->NewWritableFile(fname, &inner, options);
+    if (!s.ok()) return s;
+    *result = std::make_unique<RecordingWritableFile>(std::move(inner), fname, this);
+    return s;
+  }
+
+  rocksdb::Status NewDirectory(const std::string &name, std::unique_ptr<rocksdb::Directory> *result) override {
+    std::unique_ptr<rocksdb::Directory> inner;
+    auto s = target()->NewDirectory(name, &inner);
+    if (!s.ok()) return s;
+    *result = std::make_unique<RecordingDirectory>(std::move(inner), name, this);
+    return s;
+  }
+
+  rocksdb::Status RenameFile(const std::string &src, const std::string &dst) override {
+    events_.push_back("rename:" + src + "->" + dst);
+    return target()->RenameFile(src, dst);
+  }
+
+  const std::vector<std::string> &Events() const { return events_; }
+  void ClearEvents() { events_.clear(); }
+  void SetFailNextFileFsync(bool fail) { fail_next_file_fsync_ = fail; }
+
+ private:
+  class RecordingWritableFile : public rocksdb::WritableFileWrapper {
+   public:
+    RecordingWritableFile(std::unique_ptr<rocksdb::WritableFile> inner, std::string fname, RecordingSyncEnv *env)
+        : rocksdb::WritableFileWrapper(inner.get()), inner_(std::move(inner)), fname_(std::move(fname)), env_(env) {}
+
+    rocksdb::Status Fsync() override {
+      env_->events_.push_back("file_fsync:" + fname_);
+      if (env_->fail_next_file_fsync_) {
+        env_->fail_next_file_fsync_ = false;
+        return rocksdb::Status::IOError("injected fsync failure");
+      }
+      return rocksdb::WritableFileWrapper::Fsync();
+    }
+
+    rocksdb::Status Close() override {
+      env_->events_.push_back("file_close:" + fname_);
+      return rocksdb::WritableFileWrapper::Close();
+    }
+
+   private:
+    std::unique_ptr<rocksdb::WritableFile> inner_;
+    std::string fname_;
+    RecordingSyncEnv *env_;
+  };
+
+  class RecordingDirectory : public rocksdb::DirectoryWrapper {
+   public:
+    RecordingDirectory(std::unique_ptr<rocksdb::Directory> inner, std::string name, RecordingSyncEnv *env)
+        : rocksdb::DirectoryWrapper(inner.get()), inner_(std::move(inner)), name_(std::move(name)), env_(env) {}
+
+    rocksdb::Status Fsync() override {
+      env_->events_.push_back("dir_fsync:" + name_);
+      return rocksdb::DirectoryWrapper::Fsync();
+    }
+
+   private:
+    std::unique_ptr<rocksdb::Directory> inner_;
+    std::string name_;
+    RecordingSyncEnv *env_;
+  };
+
+  std::vector<std::string> events_;
+  bool fail_next_file_fsync_ = false;
+};
+
+int FindEventIndex(const std::vector<std::string> &events, const std::string &target) {
+  auto it = std::find(events.begin(), events.end(), target);
+  if (it == events.end()) return -1;
+  return static_cast<int>(std::distance(events.begin(), it));
+}
+
+}  // namespace
+
+TEST(Storage, ReplDataManagerCommitTmpFileFsyncsBeforeSwap) {
+  const std::string test_dir = "test_repl_commit_fsync";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  Config config;
+  config.db_dir = test_dir + "/db";
+  config.sync_checkpoint_dir = test_dir + "/sync_checkpoint";
+  config.slot_id_encoded = false;
+
+  RecordingSyncEnv sync_env(rocksdb::Env::Default());
+  engine::Storage storage(&config, &sync_env);
+
+  const std::string base_dir = config.sync_checkpoint_dir;
+  auto wf = engine::Storage::ReplDataManager::NewTmpFile(&storage, base_dir, "000010.sst");
+  ASSERT_TRUE(wf);
+  ASSERT_TRUE(wf->Append("sst-payload").ok());
+
+  ASSERT_TRUE(engine::Storage::ReplDataManager::CommitTmpFile(&storage, base_dir, "000010.sst", std::move(wf)).IsOK());
+  EXPECT_TRUE(std::filesystem::exists(base_dir + "/000010.sst"));
+  EXPECT_FALSE(std::filesystem::exists(base_dir + "/000010.sst.tmp"));
+
+  const std::string tmp_path = base_dir + "/000010.sst.tmp";
+  const std::string final_path = base_dir + "/000010.sst";
+  int fsync_idx = FindEventIndex(sync_env.Events(), "file_fsync:" + tmp_path);
+  int close_idx = FindEventIndex(sync_env.Events(), "file_close:" + tmp_path);
+  int rename_idx = FindEventIndex(sync_env.Events(), "rename:" + tmp_path + "->" + final_path);
+  int dir_fsync_idx = FindEventIndex(sync_env.Events(), "dir_fsync:" + base_dir);
+  ASSERT_GE(fsync_idx, 0);
+  ASSERT_GE(close_idx, 0);
+  ASSERT_GE(rename_idx, 0);
+  ASSERT_GE(dir_fsync_idx, 0);
+  EXPECT_LT(fsync_idx, close_idx);
+  EXPECT_LT(close_idx, rename_idx);
+  EXPECT_LT(rename_idx, dir_fsync_idx);
+
+  // Verify fsync failure aborts before renaming tmp file.
+  sync_env.ClearEvents();
+  auto failing_wf = engine::Storage::ReplDataManager::NewTmpFile(&storage, base_dir, "000011.sst");
+  ASSERT_TRUE(failing_wf);
+  ASSERT_TRUE(failing_wf->Append("bad-payload").ok());
+  sync_env.SetFailNextFileFsync(true);
+  EXPECT_FALSE(
+      engine::Storage::ReplDataManager::CommitTmpFile(&storage, base_dir, "000011.sst", std::move(failing_wf)).IsOK());
+  EXPECT_FALSE(std::filesystem::exists(base_dir + "/000011.sst"));
+  EXPECT_LT(FindEventIndex(sync_env.Events(), "rename:" + base_dir + "/000011.sst.tmp->" + base_dir + "/000011.sst"),
+            0);
+}
+
+TEST(Storage, RestoreFromCheckpointFsyncsDirectories) {
+  const std::string test_dir = "test_restore_checkpoint_fsync";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directory(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  const std::string master_db_dir = test_dir + "/master_db";
+  const std::string raw_checkpoint_dir = test_dir + "/raw_checkpoint";
+
+  // Build a real master DB with flushed SST data and export a checkpoint.
+  {
+    Config master_cfg;
+    CLIOptions master_opts;
+    master_opts.cli_options.emplace_back("dir", test_dir + "/master");
+    ASSERT_TRUE(master_cfg.Load(master_opts).IsOK());
+    master_cfg.db_dir = master_db_dir;
+    master_cfg.checkpoint_dir = test_dir + "/master_cp";
+    master_cfg.slot_id_encoded = false;
+    auto master_storage = std::make_unique<engine::Storage>(&master_cfg);
+    ASSERT_TRUE(master_storage->Open().IsOK());
+
+    auto ctx = engine::Context(master_storage.get());
+    auto *meta_cf = master_storage->GetCFHandle(ColumnFamilyID::Metadata);
+    rocksdb::WriteBatch batch;
+    batch.Put(meta_cf, "checkpoint-key", "checkpoint-val");
+    ASSERT_TRUE(master_storage->Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+    ASSERT_TRUE(master_storage->FlushMemTable(meta_cf, rocksdb::FlushOptions()).ok());
+
+    rocksdb::Checkpoint *cp_ptr = nullptr;
+    ASSERT_TRUE(rocksdb::Checkpoint::Create(master_storage->GetDB(), &cp_ptr).ok());
+    std::unique_ptr<rocksdb::Checkpoint> cp(cp_ptr);
+    ASSERT_TRUE(cp->CreateCheckpoint(raw_checkpoint_dir).ok());
+  }
+
+  Config replica_cfg;
+  CLIOptions replica_opts;
+  replica_opts.cli_options.emplace_back("dir", test_dir + "/replica");
+  ASSERT_TRUE(replica_cfg.Load(replica_opts).IsOK());
+  replica_cfg.db_dir = test_dir + "/replica_db";
+  replica_cfg.checkpoint_dir = test_dir + "/replica_cp";
+  replica_cfg.sync_checkpoint_dir = test_dir + "/sync_checkpoint";
+  replica_cfg.backup_dir = test_dir + "/backup";
+  replica_cfg.slot_id_encoded = false;
+
+  RecordingSyncEnv sync_env(rocksdb::Env::Default());
+  auto replica_storage = std::make_unique<engine::Storage>(&replica_cfg, &sync_env);
+  ASSERT_TRUE(replica_storage->Open().IsOK());
+
+  // Copy raw checkpoint files through NewTmpFile + CommitTmpFile, mimicking full sync.
+  for (const auto &entry : std::filesystem::directory_iterator(raw_checkpoint_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string filename = entry.path().filename().string();
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    std::string contents((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    auto wf = engine::Storage::ReplDataManager::NewTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
+                                                           filename);
+    ASSERT_TRUE(wf);
+    ASSERT_TRUE(wf->Append(contents).ok());
+    ASSERT_TRUE(engine::Storage::ReplDataManager::CommitTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
+                                                                filename, std::move(wf))
+                    .IsOK());
+  }
+
+  sync_env.ClearEvents();
+  replica_storage->CloseDB();
+  ASSERT_TRUE(replica_storage->RestoreFromCheckpoint().IsOK());
+
+  int rename_idx =
+      FindEventIndex(sync_env.Events(), "rename:" + replica_cfg.sync_checkpoint_dir + "->" + replica_cfg.db_dir);
+  int db_dir_fsync_idx = FindEventIndex(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir);
+  int parent_dir_fsync_idx = FindEventIndex(sync_env.Events(), "dir_fsync:" + test_dir);
+  ASSERT_GE(rename_idx, 0);
+  ASSERT_GE(db_dir_fsync_idx, 0);
+  ASSERT_GE(parent_dir_fsync_idx, 0);
+  EXPECT_LT(rename_idx, db_dir_fsync_idx);
+  EXPECT_LT(rename_idx, parent_dir_fsync_idx);
+
+  auto ctx = engine::Context(replica_storage.get());
+  auto *replica_meta_cf = replica_storage->GetCFHandle(ColumnFamilyID::Metadata);
+  std::string got;
+  ASSERT_TRUE(replica_storage->Get(ctx, ctx.GetReadOptions(), replica_meta_cf, "checkpoint-key", &got).ok());
+  EXPECT_EQ(got, "checkpoint-val");
 }

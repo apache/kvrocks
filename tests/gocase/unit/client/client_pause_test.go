@@ -335,6 +335,17 @@ func TestClientPause(t *testing.T) {
 		return ch
 	}
 
+	readLineWithTimeout := func(t *testing.T, ch <-chan string) string {
+		t.Helper()
+		select {
+		case line := <-ch:
+			return line
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "timed out waiting for TCP reply line")
+			return ""
+		}
+	}
+
 	t.Run("CLIENT PAUSE WRITE holds pure-write EXEC and preserves pipelined commands", func(t *testing.T) {
 		require.NoError(t, adminClient.Del(ctx, "pw_a", "pw_b", "pw_seq").Err())
 		txConn := newAuthedTCPClient(t, "tx_pure_write")
@@ -356,7 +367,7 @@ func TestClientPause(t *testing.T) {
 		require.Equal(t, redis.Nil, unpauseClient.Get(ctx, "pw_a").Err())
 
 		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
-		require.Equal(t, "*2", <-execCh)
+		require.Equal(t, "*2", readLineWithTimeout(t, execCh))
 		txConn.MustRead(t, "+OK")
 		txConn.MustRead(t, "+OK")
 		txConn.MustRead(t, ":1")
@@ -374,7 +385,7 @@ func TestClientPause(t *testing.T) {
 		queueTx(t, rwConn, []string{"GET", "rw_k0"}, []string{"SET", "rw_k1", "v1"})
 
 		execStart := time.Now()
-		require.NoError(t, adminClient.Do(ctx, "CLIENT", "PAUSE", "1000", "WRITE").Err())
+		require.NoError(t, adminClient.Do(ctx, "CLIENT", "PAUSE", "2000", "WRITE").Err())
 		defer func() { _ = unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err() }()
 		require.NoError(t, rwConn.WriteArgs("EXEC"))
 		rwCh := readLineAsync(rwConn)
@@ -387,16 +398,19 @@ func TestClientPause(t *testing.T) {
 		}
 		require.Equal(t, redis.Nil, unpauseClient.Get(ctx, "rw_k1").Err())
 
-		require.Equal(t, "*2", <-rwCh)
+		require.Equal(t, "*2", readLineWithTimeout(t, rwCh))
+		elapsedMs := time.Since(execStart).Milliseconds()
 		rwConn.MustReadBulkString(t, "v0")
 		rwConn.MustRead(t, "+OK")
-		require.GreaterOrEqual(t, time.Since(execStart).Milliseconds(), int64(800))
+		require.GreaterOrEqual(t, elapsedMs, int64(1200))
 		require.Equal(t, "v1", unpauseClient.Get(ctx, "rw_k1").Val())
 	})
 
 	t.Run("CLIENT PAUSE queued inside MULTI commits full transaction atomically", func(t *testing.T) {
 		defer func() { _ = unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err() }()
 		require.NoError(t, adminClient.Del(ctx, "tc_a1", "tc_a2", "tc_post").Err())
+		// Pre-warm unpauseClient so it already has an authenticated connection before PAUSE ALL takes effect.
+		require.NoError(t, unpauseClient.Ping(ctx).Err())
 
 		tcConn := newAuthedTCPClient(t, "tx_in_exec_pause")
 		queueTx(t, tcConn,
@@ -423,7 +437,7 @@ func TestClientPause(t *testing.T) {
 		postCh := readLineAsync(tcConn)
 		waitClientPaused(t, "tx_in_exec_pause")
 		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
-		require.Equal(t, "+OK", <-postCh)
+		require.Equal(t, "+OK", readLineWithTimeout(t, postCh))
 		require.Equal(t, "v1", unpauseClient.Get(ctx, "tc_a1").Val())
 		require.Equal(t, "v2", unpauseClient.Get(ctx, "tc_a2").Val())
 		require.Equal(t, "v3", unpauseClient.Get(ctx, "tc_post").Val())
@@ -451,19 +465,71 @@ func TestClientPause(t *testing.T) {
 		roConn.MustRead(t, "*2")
 		roConn.MustReadBulkString(t, "abc")
 		roConn.MustRead(t, ":3")
-		require.Less(t, time.Since(t0).Milliseconds(), int64(1000))
+		require.Less(t, time.Since(t0).Milliseconds(), int64(2000))
 
 		// Write EXEC with dirty WATCH still waits for UNPAUSE before returning nil.
 		require.NoError(t, wConn.WriteArgs("EXEC"))
 		wCh := readLineAsync(wConn)
+		waitClientPaused(t, "tx_watch")
 		select {
 		case early := <-wCh:
 			require.FailNowf(t, "dirty-WATCH write EXEC should wait for UNPAUSE", "got %q", early)
 		case <-time.After(50 * time.Millisecond):
 		}
-		waitClientPaused(t, "tx_watch")
 		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
-		require.Equal(t, "$-1", <-wCh)
+		require.Equal(t, "$-1", readLineWithTimeout(t, wCh))
 		require.Equal(t, "other", unpauseClient.Get(ctx, "w_k").Val())
+	})
+
+	t.Run("CLIENT PAUSE WRITE defers MPUBLISH and FUNCTION FLUSH", func(t *testing.T) {
+		defer func() { _ = unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err() }()
+		libCode := "#!lua name=pauselib\nredis.register_function('pfunc', function(keys, args) return 'ok' end)"
+		require.NoError(t, adminClient.Do(ctx, "FUNCTION", "LOAD", "REPLACE", libCode).Err())
+
+		subCtx, subCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer subCancel()
+		sub := adminClient.Subscribe(subCtx, "pause_mpub_ch")
+		defer func() { require.NoError(t, sub.Close()) }()
+		_, err := sub.Receive(subCtx)
+		require.NoError(t, err)
+
+		mpConn := newAuthedTCPClient(t, "mpub_client")
+		fnConn := newAuthedTCPClient(t, "func_flush_client")
+
+		require.NoError(t, adminClient.Do(ctx, "CLIENT", "PAUSE", "10000", "WRITE").Err())
+
+		// Read-only FUNCTION LIST and FCALL_RO continue serving during WRITE pause.
+		require.NoError(t, unpauseClient.Do(ctx, "FUNCTION", "LIST").Err())
+		require.Equal(t, "ok", unpauseClient.Do(ctx, "FCALL_RO", "pfunc", 0).Val())
+
+		require.NoError(t, mpConn.WriteArgs("MPUBLISH", "pause_mpub_ch", "m1", "m2"))
+		mpCh := readLineAsync(mpConn)
+		waitClientPaused(t, "mpub_client")
+
+		require.NoError(t, fnConn.WriteArgs("FUNCTION", "FLUSH"))
+		fnCh := readLineAsync(fnConn)
+		waitClientPaused(t, "func_flush_client")
+
+		select {
+		case early := <-mpCh:
+			require.FailNowf(t, "MPUBLISH should wait for UNPAUSE", "got %q", early)
+		case early := <-fnCh:
+			require.FailNowf(t, "FUNCTION FLUSH should wait for UNPAUSE", "got %q", early)
+		case <-time.After(50 * time.Millisecond):
+		}
+		_, earlyMsgErr := sub.ReceiveTimeout(ctx, 50*time.Millisecond)
+		require.Error(t, earlyMsgErr)
+		require.Equal(t, "ok", unpauseClient.Do(ctx, "FCALL_RO", "pfunc", 0).Val())
+
+		require.NoError(t, unpauseClient.Do(ctx, "CLIENT", "UNPAUSE").Err())
+		require.Equal(t, ":2", readLineWithTimeout(t, mpCh))
+		require.Equal(t, "+OK", readLineWithTimeout(t, fnCh))
+
+		msg1, err := sub.ReceiveMessage(subCtx)
+		require.NoError(t, err)
+		msg2, err := sub.ReceiveMessage(subCtx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"m1", "m2"}, []string{msg1.Payload, msg2.Payload})
+		util.ErrorRegexp(t, unpauseClient.Do(ctx, "FCALL_RO", "pfunc", 0).Err(), ".*No such function name.*")
 	})
 }

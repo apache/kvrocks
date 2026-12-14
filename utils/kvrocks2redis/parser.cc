@@ -22,6 +22,7 @@
 
 #include <rocksdb/write_batch.h>
 
+#include <limits>
 #include <memory>
 
 #include "cluster/redis_slot.h"
@@ -30,7 +31,7 @@
 #include "server/redis_reply.h"
 #include "storage/redis_metadata.h"
 #include "time_util.h"
-#include "types/redis_json.h"
+#include "types/json.h"
 #include "types/redis_string.h"
 
 Status Parser::ParseFullDB() {
@@ -84,11 +85,40 @@ Status Parser::parseSimpleKV(const Slice &ns_key, const Slice &value, uint64_t e
 }
 
 Status Parser::parseJsonKV(const Slice &ns_key, const Slice &value, uint64_t expire) {
-  JsonValue json_value;
-  auto ds = redis::Json::FromRawString(value.ToStringView(), &json_value);
+  // Decode the metadata directly instead of Database::ParseMetadata: the scan
+  // already checked expiration, and a second wall-clock check here would abort
+  // the whole export when a key expires between the two checks.
+  Slice rest = value;
+  JsonMetadata metadata(false);
+  auto ds = metadata.Decode(&rest);
   if (!ds.ok()) return {Status::NotOK, ds.ToString()};
-  auto json_bytes = GET_OR_RET(json_value.Dump());
+
   auto [ns, user_key] = ExtractNamespaceKey<std::string>(ns_key, slot_id_encoded_);
+
+  // The source instance may persist documents nested beyond the reader-side
+  // default: json-max-nesting-depth is configurable on the write path, while
+  // kvrocks2redis does not load the source configuration. Export whatever was
+  // stored instead of rejecting it.
+  constexpr int export_max_nesting_depth = std::numeric_limits<int>::max();
+  std::string json_bytes;
+  {
+    JsonValue json_value;
+    if (metadata.format == JsonStorageFormat::JSON) {
+      auto parsed = JsonValue::FromString(rest.ToStringView(), export_max_nesting_depth);
+      if (!parsed) return {Status::NotOK, parsed.Msg()};
+      json_value = *std::move(parsed);
+    } else if (metadata.format == JsonStorageFormat::CBOR) {
+      auto parsed = JsonValue::FromCBOR(rest.ToStringView(), export_max_nesting_depth);
+      if (!parsed) return {Status::NotOK, parsed.Msg()};
+      json_value = *std::move(parsed);
+    } else {
+      return {Status::NotOK, "unknown JSON storage format: " + std::to_string(static_cast<uint8_t>(metadata.format))};
+    }
+    auto dumped = json_value.Dump(export_max_nesting_depth);
+    if (!dumped) return {Status::NotOK, dumped.Msg()};
+    json_bytes = *std::move(dumped);
+    // Release the jsoncons DOM before building the RESP command below.
+  }
 
   auto s = writer_->Write(ns, {redis::ArrayOfBulkStrings({"JSON.SET", user_key, "$", json_bytes})});
   if (!s.IsOK()) return s;

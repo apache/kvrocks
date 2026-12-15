@@ -105,7 +105,7 @@ func TestMulti(t *testing.T) {
 		largeC := strings.Repeat("C", 64)
 
 		require.NoError(t, rdb.ConfigSet(ctx, "rocksdb.write_options.write_batch_max_bytes", "0").Err())
-		require.NoError(t, rdb.Del(ctx, "txhash", "after").Err())
+		require.NoError(t, rdb.Del(ctx, "txhash", "before", "after").Err())
 		require.NoError(t, rdb.HSet(ctx, "txhash", "f1", "old1", "f2", "old2", "f3", "old3").Err())
 		require.NoError(t, rdb.ConfigSet(ctx, "rocksdb.write_options.write_batch_max_bytes", "180").Err())
 		defer func() {
@@ -113,16 +113,19 @@ func TestMulti(t *testing.T) {
 		}()
 
 		require.NoError(t, rdb.Do(ctx, "MULTI").Err())
+		require.NoError(t, rdb.Do(ctx, "SET", "before", "ok").Err())
 		require.NoError(t, rdb.Do(ctx, "HSET", "txhash", "f1", largeA, "f2", largeB, "f3", largeC).Err())
 		require.NoError(t, rdb.Do(ctx, "SET", "after", "ok").Err())
 		require.NoError(t, rdb.Do(ctx, "HMGET", "txhash", "f1", "f2", "f3").Err())
 
 		replies := rdb.Do(ctx, "EXEC").Val().([]interface{})
-		require.Len(t, replies, 3)
-		require.ErrorContains(t, replies[0].(error), "Memory limit reached")
-		require.Equal(t, "OK", replies[1])
-		require.Equal(t, []interface{}{"old1", "old2", "old3"}, replies[2])
+		require.Len(t, replies, 4)
+		require.Equal(t, "OK", replies[0])
+		require.ErrorContains(t, replies[1].(error), "Memory limit reached")
+		require.Equal(t, "OK", replies[2])
+		require.Equal(t, []interface{}{"old1", "old2", "old3"}, replies[3])
 		require.Equal(t, []interface{}{"old1", "old2", "old3"}, rdb.HMGet(ctx, "txhash", "f1", "f2", "f3").Val())
+		require.Equal(t, "ok", rdb.Get(ctx, "before").Val())
 		require.Equal(t, "ok", rdb.Get(ctx, "after").Val())
 	})
 

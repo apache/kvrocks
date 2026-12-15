@@ -19,6 +19,7 @@
  */
 
 #include <cstdint>
+#include <limits>
 
 #include "commander.h"
 #include "commands/ttl_util.h"
@@ -50,6 +51,14 @@ std::string JsonStorageFormatName(JsonStorageFormat format) {
       return "cbor";
   }
   return "unknown";
+}
+
+StatusOr<int64_t> ExpireTimeMs(int64_t value, int64_t ms_per_unit, int64_t base_ms) {
+  if (value < std::numeric_limits<int64_t>::min() / ms_per_unit ||
+      value > (std::numeric_limits<int64_t>::max() - base_ms) / ms_per_unit) {
+    return {Status::RedisExecErr, errInvalidExpireTime};
+  }
+  return value * ms_per_unit + base_ms;
 }
 
 }  // namespace
@@ -208,7 +217,8 @@ class CommandExpire : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], ttl_ * 1000 + util::GetTimeStampMS());
+    const auto deadline = GET_OR_RET(ExpireTimeMs(ttl_, 1000, util::GetTimeStampMS()));
+    auto s = ttl_ <= 0 ? redis.Del(ctx, args_[1]) : redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -218,20 +228,21 @@ class CommandExpire : public Commander {
   }
 
  private:
-  uint64_t ttl_ = 0;
+  int64_t ttl_ = 0;
 };
 
 class CommandPExpire : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
-    seconds_ = GET_OR_RET(ParseInt<int64_t>(args[2], 10)) + util::GetTimeStampMS();
+    ttl_ms_ = GET_OR_RET(ParseInt<int64_t>(args[2], 10));
     return Status::OK();
   }
 
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], seconds_);
+    const auto deadline = GET_OR_RET(ExpireTimeMs(ttl_ms_, 1, util::GetTimeStampMS()));
+    auto s = ttl_ms_ <= 0 ? redis.Del(ctx, args_[1]) : redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -241,7 +252,7 @@ class CommandPExpire : public Commander {
   }
 
  private:
-  uint64_t seconds_ = 0;
+  int64_t ttl_ms_ = 0;
 };
 
 class CommandExpireAt : public Commander {
@@ -260,7 +271,9 @@ class CommandExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], timestamp_ * 1000);
+    const auto deadline = GET_OR_RET(ExpireTimeMs(timestamp_, 1000, 0));
+    auto s = deadline <= static_cast<int64_t>(util::GetTimeStampMS()) ? redis.Del(ctx, args_[1])
+                                                                      : redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -270,7 +283,7 @@ class CommandExpireAt : public Commander {
   }
 
  private:
-  uint64_t timestamp_ = 0;
+  int64_t timestamp_ = 0;
 };
 
 class CommandPExpireAt : public Commander {
@@ -289,7 +302,8 @@ class CommandPExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], timestamp_);
+    auto s = timestamp_ <= static_cast<int64_t>(util::GetTimeStampMS()) ? redis.Del(ctx, args_[1])
+                                                                        : redis.Expire(ctx, args_[1], timestamp_);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -299,7 +313,7 @@ class CommandPExpireAt : public Commander {
   }
 
  private:
-  uint64_t timestamp_ = 0;
+  int64_t timestamp_ = 0;
 };
 
 class CommandExpireTime : public Commander {

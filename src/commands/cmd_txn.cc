@@ -85,18 +85,12 @@ class CommandExec : public Commander {
     conn->SetInExec();
     auto s = storage->BeginTxn();
     if (s.IsOK()) {
-      s = conn->ExecuteCommands(conn->GetMultiExecCommands());
+      conn->ExecuteCommands(conn->GetMultiExecCommands());
       // In Redis, errors happening after EXEC instead are not handled in a special way:
       // all the other commands will be executed even if some command fails during
       // the transaction.
       // So, if conn->IsMultiError(), the transaction should still be committed.
-      // Only fatal internal errors make ExecuteCommands return a non-OK status
-      // (e.g. savepoint failures) and abort the shared batch.
-      if (s.IsOK()) {
-        s = storage->CommitTxn();
-      } else if (auto abort_s = storage->AbortTxn(); !abort_s.IsOK()) {
-        s = abort_s;
-      }
+      s = storage->CommitTxn();
     }
 
     // Publish queued notifications after a successful commit.

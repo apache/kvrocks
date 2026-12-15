@@ -313,10 +313,12 @@ class Storage {
 
   Status BeginTxn();
   Status CommitTxn();
-  Status AbortTxn();
-  Status SetTxnSavePoint();
-  Status PopTxnSavePoint();
-  Status RollbackTxnToSavePoint();
+
+  // Each write command in exec sets a savepoint in txn_write_batch_. FinishTxnSavepoint
+  // keeps the writes or rolls them back.
+  Status SetTxnSavepoint();
+  Status FinishTxnSavepoint(bool keep_writes);
+  bool IsTxnBatchUsable() const;
   ObserverOrUniquePtr<rocksdb::WriteBatchBase> GetWriteBatchBase();
 
   Storage(const Storage &) = delete;
@@ -407,6 +409,7 @@ class Storage {
   // Notice: the reason why we can use the global transaction? because the EXEC is an exclusive
   // command, so it won't have multi transactions to be executed at the same time.
   std::unique_ptr<rocksdb::WriteBatchWithIndex> txn_write_batch_;
+  Status txn_savepoint_error_;
 
   rocksdb::WriteOptions default_write_opts_;
 
@@ -524,6 +527,15 @@ struct Context {
   }
 
   bool HasKeyspaceEvents() const { return !keyspace_events_.empty(); }
+
+  size_t KeyspaceEventCount() const { return keyspace_events_.size(); }
+
+  void TruncateKeyspaceEvents(size_t count) {
+    if (count >= keyspace_events_.size()) {
+      return;
+    }
+    keyspace_events_.erase(keyspace_events_.begin() + count, keyspace_events_.end());
+  }
 
   std::vector<KeyspaceEvent> TakeKeyspaceEvents() {
     std::vector<KeyspaceEvent> events;

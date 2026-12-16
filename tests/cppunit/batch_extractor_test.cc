@@ -23,9 +23,104 @@
 
 #include <tuple>
 
+#include "config/config.h"
 #include "server/redis_reply.h"
 #include "test_base.h"
 #include "types/json.h"
+#include "types/redis_string.h"
+
+TEST(WriteBatchExtractorTest, IgnoreNonFlushOperations) {
+  const std::vector<std::string> targets{kDefaultNamespace};
+  WriteBatchExtractor extractor(false, -1, true, &targets);
+  extractor.LogData(redis::WriteBatchLogData(kRedisNone, {std::to_string(kRedisCmdFlushDB)}).Encode());
+  extractor.LogData(redis::WriteBatchLogData(kRedisNone, {std::to_string(kRedisCmdFlushAll), "extra"}).Encode());
+  extractor.LogData(redis::WriteBatchLogData(kRedisList, {std::to_string(kRedisCmdFlushAll)}).Encode());
+  EXPECT_TRUE(extractor.GetRESPCommands()->empty());
+
+  WriteBatchExtractor without_targets(false, -1, true);
+  without_targets.LogData(redis::WriteBatchLogData(kRedisNone, {std::to_string(kRedisCmdFlushAll)}).Encode());
+  EXPECT_TRUE(without_targets.GetRESPCommands()->empty());
+}
+
+class WriteBatchExtractorFlushTest : public TestBase {
+ protected:
+  void extractUpdatesSince(uint64_t sequence) {
+    std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+    auto status = storage_->GetWALIter(sequence, &iter);
+    ASSERT_TRUE(status.IsOK()) << status.Msg();
+    ASSERT_TRUE(iter->Valid());
+    for (; iter->Valid(); iter->Next()) {
+      auto s = iter->GetBatch().writeBatchPtr->Iterate(&extractor_);
+      ASSERT_TRUE(s.ok()) << s.ToString();
+    }
+    ASSERT_TRUE(iter->status().ok());
+  }
+
+  const std::vector<std::string> targets_{kDefaultNamespace, "test-ns"};
+  WriteBatchExtractor extractor_{storage_->IsSlotIdEncoded(), -1, true, &targets_};
+};
+
+TEST_F(WriteBatchExtractorFlushTest, ExtractFlushDB) {
+  const std::string ns = "test-ns";
+  redis::String db(storage_.get(), ns);
+  auto sequence = storage_->LatestSeqNumber() + 1;
+  ASSERT_TRUE(db.Set(*ctx_, "before", "1").ok());
+  ASSERT_TRUE(db.FlushDB(*ctx_).ok());
+  ASSERT_TRUE(db.Set(*ctx_, "after", "2").ok());
+
+  extractUpdatesSince(sequence);
+  const auto &commands = *extractor_.GetRESPCommands();
+  ASSERT_EQ(commands.size(), 1);
+  const std::vector<std::string> expected = {redis::ArrayOfBulkStrings({"SET", "before", "1"}),
+                                             redis::ArrayOfBulkStrings({"FLUSHDB"}),
+                                             redis::ArrayOfBulkStrings({"SET", "after", "2"})};
+  EXPECT_EQ(commands.at(ns), expected);
+}
+
+TEST_F(WriteBatchExtractorFlushTest, ExtractFlushAll) {
+  redis::String db(storage_.get(), kDefaultNamespace);
+  redis::String unmapped(storage_.get(), "unmapped");
+  ASSERT_TRUE(db.Set(*ctx_, "key", "1").ok());
+  ASSERT_TRUE(unmapped.Set(*ctx_, "key", "2").ok());
+
+  auto sequence = storage_->LatestSeqNumber() + 1;
+  ASSERT_TRUE(db.FlushAll(*ctx_).ok());
+  std::string value;
+  EXPECT_TRUE(db.Get(*ctx_, "key", &value).IsNotFound());
+  EXPECT_TRUE(unmapped.Get(*ctx_, "key", &value).IsNotFound());
+
+  ASSERT_TRUE(db.FlushAll(*ctx_).ok());
+  ASSERT_TRUE(db.Set(*ctx_, "after", "value").ok());
+  extractUpdatesSince(sequence);
+
+  const auto &commands = *extractor_.GetRESPCommands();
+  const auto flush = redis::ArrayOfBulkStrings({"FLUSHDB"});
+  ASSERT_EQ(commands.size(), 2);
+  EXPECT_EQ(commands.at(kDefaultNamespace),
+            (std::vector<std::string>{flush, flush, redis::ArrayOfBulkStrings({"SET", "after", "value"})}));
+  EXPECT_EQ(commands.at("test-ns"), (std::vector<std::string>{flush, flush}));
+}
+
+TEST_F(WriteBatchExtractorFlushTest, FlushDBWithMaximalNamespace) {
+  const std::string ns(255, '\xff');
+  redis::String db(storage_.get(), ns);
+  redis::String other(storage_.get(), kDefaultNamespace);
+  ASSERT_TRUE(other.Set(*ctx_, "keep", "value").ok());
+  ASSERT_TRUE(db.FlushDB(*ctx_).ok());
+  ASSERT_TRUE(db.Set(*ctx_, "a", "1").ok());
+  ASSERT_TRUE(db.Set(*ctx_, "\xff", "2").ok());
+
+  auto sequence = storage_->LatestSeqNumber() + 1;
+  ASSERT_TRUE(db.FlushDB(*ctx_).ok());
+  std::string value;
+  EXPECT_TRUE(db.Get(*ctx_, "a", &value).IsNotFound());
+  EXPECT_TRUE(db.Get(*ctx_, "\xff", &value).IsNotFound());
+  EXPECT_TRUE(other.Get(*ctx_, "keep", &value).ok());
+  extractUpdatesSince(sequence);
+  const auto &commands = *extractor_.GetRESPCommands();
+  ASSERT_EQ(commands.size(), 1);
+  EXPECT_EQ(commands.at(ns), std::vector<std::string>{redis::ArrayOfBulkStrings({"FLUSHDB"})});
+}
 
 TEST(WriteBatchLogData, HashEncoding) {
   redis::WriteBatchLogData legacy(HashSubkeyEncodingMode::kLegacy);

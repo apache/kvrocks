@@ -1048,11 +1048,6 @@ bool Server::PauseConnIfNeeded(redis::Connection *conn, const std::string &cmd_n
   if (util::EqualICase(cmd_name, "client")) {
     return false;
   }
-  // Lock-free commands (e.g. CLUSTERX HEALTH) are health probes that must keep
-  // responding while clients are paused, e.g. during a manual failover.
-  if (cmd_flags & redis::kCmdNoConcurrencyLock) {
-    return false;
-  }
 
   // Re-read mode under the lock to avoid a TOCTOU race with PauseConns.
   std::lock_guard<std::mutex> lock(conn_pause_mu_);

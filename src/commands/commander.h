@@ -92,7 +92,6 @@ enum CommandFlags : uint64_t {
   // "lock-free" flag, for commands that must keep responding while other commands hold
   // the global works concurrency lock, e.g. health probes. These commands don't take the
   // lock at all, so they must not access RocksDB or any state guarded only by that lock.
-  // They are also exempt from CLIENT PAUSE.
   kCmdNoConcurrencyLock = 1ULL << 13,
 };
 

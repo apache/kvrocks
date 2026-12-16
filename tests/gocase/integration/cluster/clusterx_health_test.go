@@ -218,10 +218,11 @@ func TestClusterXHealth(t *testing.T) {
 		}, 5*time.Second, 100*time.Millisecond)
 	})
 
-	t.Run("responds while clients are paused", func(t *testing.T) {
+	t.Run("is not held by CLIENT PAUSE WRITE", func(t *testing.T) {
+		// kvrocks-controller pauses writes during a manual failover; the probe must keep answering.
 		pauser := srv.NewClient()
 		defer func() { require.NoError(t, pauser.Close()) }()
-		require.NoError(t, pauser.Do(ctx, "CLIENT", "PAUSE", 2000, "ALL").Err())
+		require.NoError(t, pauser.Do(ctx, "CLIENT", "PAUSE", 60000, "WRITE").Err())
 		defer func() { require.NoError(t, pauser.Do(ctx, "CLIENT", "UNPAUSE").Err()) }()
 
 		start := time.Now()
@@ -229,14 +230,44 @@ func TestClusterXHealth(t *testing.T) {
 		require.NoError(t, err)
 		parseClusterHealth(t, reply)
 		require.Less(t, time.Since(start), time.Second)
+	})
 
-		// Other commands are still paused
-		c := srv.NewTCPClient()
-		defer func() { require.NoError(t, c.Close()) }()
-		require.NoError(t, c.WriteArgs("PING"))
-		start = time.Now()
-		c.MustRead(t, "+PONG")
-		require.Greater(t, time.Since(start), time.Second)
+	t.Run("is held by CLIENT PAUSE ALL until unpaused", func(t *testing.T) {
+		pauser := srv.NewClient()
+		defer func() { require.NoError(t, pauser.Close()) }()
+		require.NoError(t, pauser.Do(ctx, "CLIENT", "PAUSE", 60000, "ALL").Err())
+		unpaused := false
+		defer func() {
+			if !unpaused {
+				require.NoError(t, pauser.Do(ctx, "CLIENT", "UNPAUSE").Err())
+			}
+		}()
+
+		type probeResult struct {
+			reply string
+			err   error
+		}
+		done := make(chan probeResult, 1)
+		go func() {
+			reply, err := probeClusterHealth(srv)
+			done <- probeResult{reply, err}
+		}()
+
+		select {
+		case res := <-done:
+			require.Failf(t, "CLUSTERX HEALTH answered during CLIENT PAUSE ALL", "reply: %q, err: %v", res.reply, res.err)
+		case <-time.After(time.Second):
+		}
+
+		require.NoError(t, pauser.Do(ctx, "CLIENT", "UNPAUSE").Err())
+		unpaused = true
+		select {
+		case res := <-done:
+			require.NoError(t, res.err)
+			parseClusterHealth(t, res.reply)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "CLUSTERX HEALTH didn't answer after CLIENT UNPAUSE")
+		}
 	})
 }
 

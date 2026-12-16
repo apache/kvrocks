@@ -245,7 +245,7 @@ class CommandGetRange : public Commander {
     }
 
     if (s.IsNotFound()) {
-      *output = conn->NilString();
+      *output = redis::BulkString("");
       return Status::OK();
     }
 
@@ -256,7 +256,7 @@ class CommandGetRange : public Commander {
     if (stop_ < 0 && !reversed_negative_range && !value.empty()) stop_ = 0;
     if (stop_ > static_cast<int>(value.size())) stop_ = static_cast<int>(value.size());
     if (start_ > stop_) {
-      *output = conn->NilString();
+      *output = redis::BulkString("");
     } else {
       *output = redis::BulkString(value.substr(start_, stop_ - start_ + 1));
     }

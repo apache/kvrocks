@@ -762,6 +762,20 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, "Hello World", rdb.GetRange(ctx, "mykey", -5000, 10000).Val())
 	})
 
+	t.Run("GETRANGE with end before the first byte", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "hello", 0).Err())
+		val, err := rdb.GetRange(ctx, "k", 0, -100).Result()
+		require.NoError(t, err)
+		require.Equal(t, "h", val)
+		require.Equal(t, "h", rdb.Do(ctx, "SUBSTR", "k", -20, -10).Val())
+
+		val, err = rdb.GetRange(ctx, "k", -10, -20).Result()
+		if err != nil {
+			require.ErrorIs(t, err, redis.Nil)
+		}
+		require.Empty(t, val)
+	})
+
 	t.Run("GETRANGE against integer-encoded value", func(t *testing.T) {
 		require.NoError(t, rdb.Set(ctx, "mykey", 1234, 0).Err())
 		require.EqualValues(t, "123", rdb.GetRange(ctx, "mykey", 0, 2).Val())

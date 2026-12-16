@@ -748,7 +748,20 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 
 	t.Run("GETRANGE against non-existing key", func(t *testing.T) {
 		require.NoError(t, rdb.Del(ctx, "mykey").Err())
-		require.EqualValues(t, "", rdb.GetRange(ctx, "mykey", 0, -1).Val())
+		// Redis replies with an empty bulk string, not a nil reply
+		val, err := rdb.GetRange(ctx, "mykey", 0, -1).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, "", val)
+	})
+
+	t.Run("GETRANGE with an empty range returns an empty string", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "mykey", "Hello World", 0).Err())
+		val, err := rdb.GetRange(ctx, "mykey", 5, 3).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, "", val)
+		val, err = rdb.GetRange(ctx, "mykey", -1, -5).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, "", val)
 	})
 
 	t.Run("GETRANGE against string value", func(t *testing.T) {
@@ -775,7 +788,7 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 	// Since go-redis does not support SUBSTR, use Do to call the SUBSTR command.
 	t.Run("SUBSTR against non-existing key", func(t *testing.T) {
 		require.NoError(t, rdb.Del(ctx, "mykey").Err())
-		require.Nil(t, rdb.Do(ctx, "SUBSTR", "mykey", 0, -1).Val())
+		require.EqualValues(t, "", rdb.Do(ctx, "SUBSTR", "mykey", 0, -1).Val())
 	})
 
 	t.Run("SUBSTR against string value", func(t *testing.T) {
@@ -784,7 +797,7 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, "ll", rdb.Do(ctx, "SUBSTR", "mykey", 2, 3).Val())
 		require.EqualValues(t, "Hello World", rdb.Do(ctx, "SUBSTR", "mykey", 0, -1).Val())
 		require.EqualValues(t, "orld", rdb.Do(ctx, "SUBSTR", "mykey", -4, -1).Val())
-		require.Nil(t, rdb.Do(ctx, "SUBSTR", "mykey", 5, 3).Val())
+		require.EqualValues(t, "", rdb.Do(ctx, "SUBSTR", "mykey", 5, 3).Val())
 		require.EqualValues(t, " World", rdb.Do(ctx, "SUBSTR", "mykey", 5, 5000).Val())
 		require.EqualValues(t, "Hello World", rdb.Do(ctx, "SUBSTR", "mykey", -5000, 10000).Val())
 	})
@@ -794,7 +807,7 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, "123", rdb.Do(ctx, "SUBSTR", "mykey", 0, 2).Val())
 		require.EqualValues(t, "1234", rdb.Do(ctx, "SUBSTR", "mykey", 0, -1).Val())
 		require.EqualValues(t, "234", rdb.Do(ctx, "SUBSTR", "mykey", -3, -1).Val())
-		require.Nil(t, rdb.Do(ctx, "SUBSTR", "mykey", 5, 3).Val())
+		require.EqualValues(t, "", rdb.Do(ctx, "SUBSTR", "mykey", 5, 3).Val())
 		require.EqualValues(t, "4", rdb.Do(ctx, "SUBSTR", "mykey", 3, 5000).Val())
 		require.EqualValues(t, "1234", rdb.Do(ctx, "SUBSTR", "mykey", -5000, 10000).Val())
 	})

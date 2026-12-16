@@ -504,6 +504,10 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     to_process_cmds->pop_front();
     if (cmd_tokens.empty()) continue;
 
+    // The connection is taken over by the replication thread after PSYNC,
+    // so the commands pipelined behind it must not be executed by this worker.
+    if (IsFlagEnabled(Connection::kSlave)) break;
+
     bool is_multi_exec = IsFlagEnabled(Connection::kMultiExec);
     if ((IsFlagEnabled(Connection::kCloseAfterReply) || IsFlagEnabled(Connection::kCloseAsync)) && !is_multi_exec)
       break;

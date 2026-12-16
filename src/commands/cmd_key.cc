@@ -61,6 +61,15 @@ StatusOr<int64_t> ExpireTimeMs(int64_t value, int64_t ms_per_unit, int64_t base_
   return value * ms_per_unit + base_ms;
 }
 
+Status ExpireImmediately(engine::Context &ctx, redis::Database &db, const std::string &key, std::string *output) {
+  uint64_t deleted = 0;
+  auto s = db.MDel(ctx, {key}, &deleted);
+  if (!s.ok()) return {Status::RedisExecErr, s.ToString()};
+
+  *output = redis::Integer(deleted);
+  return Status::OK();
+}
+
 }  // namespace
 
 class CommandType : public Commander {
@@ -218,7 +227,11 @@ class CommandExpire : public Commander {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
     const auto deadline = GET_OR_RET(ExpireTimeMs(ttl_, 1000, util::GetTimeStampMS()));
-    auto s = ttl_ <= 0 ? redis.Del(ctx, args_[1]) : redis.Expire(ctx, args_[1], deadline);
+    if (ttl_ <= 0) {
+      return ExpireImmediately(ctx, redis, args_[1], output);
+    }
+
+    auto s = redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -242,7 +255,11 @@ class CommandPExpire : public Commander {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
     const auto deadline = GET_OR_RET(ExpireTimeMs(ttl_ms_, 1, util::GetTimeStampMS()));
-    auto s = ttl_ms_ <= 0 ? redis.Del(ctx, args_[1]) : redis.Expire(ctx, args_[1], deadline);
+    if (ttl_ms_ <= 0) {
+      return ExpireImmediately(ctx, redis, args_[1], output);
+    }
+
+    auto s = redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -272,8 +289,11 @@ class CommandExpireAt : public Commander {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
     const auto deadline = GET_OR_RET(ExpireTimeMs(timestamp_, 1000, 0));
-    auto s = deadline <= static_cast<int64_t>(util::GetTimeStampMS()) ? redis.Del(ctx, args_[1])
-                                                                      : redis.Expire(ctx, args_[1], deadline);
+    if (deadline <= static_cast<int64_t>(util::GetTimeStampMS())) {
+      return ExpireImmediately(ctx, redis, args_[1], output);
+    }
+
+    auto s = redis.Expire(ctx, args_[1], deadline);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -302,8 +322,11 @@ class CommandPExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = timestamp_ <= static_cast<int64_t>(util::GetTimeStampMS()) ? redis.Del(ctx, args_[1])
-                                                                        : redis.Expire(ctx, args_[1], timestamp_);
+    if (timestamp_ <= static_cast<int64_t>(util::GetTimeStampMS())) {
+      return ExpireImmediately(ctx, redis, args_[1], output);
+    }
+
+    auto s = redis.Expire(ctx, args_[1], timestamp_);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {

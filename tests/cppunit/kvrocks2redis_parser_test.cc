@@ -92,7 +92,7 @@ TEST_P(Kvrocks2RedisParserTest, FullExportUsesPerKeyEncodingAndAbsoluteExpiratio
   for (auto default_mode : {legacy, hfe}) {
     config_.hash_encoding_mode = default_mode;
     RecordingWriter writer;
-    Parser parser(storage_.get(), &writer);
+    Parser parser(storage_.get(), &writer, {});
     ASSERT_TRUE(parser.ParseFullDB().IsOK());
     auto stored_key_expire = std::get<1>(GetParam()) ? key_expire : Metadata::ExpireMsToS(key_expire) * 1000;
     std::vector<std::string> expected = {
@@ -122,7 +122,7 @@ TEST_P(Kvrocks2RedisParserTest, FullExportPreservesStringExpiration) {
   ASSERT_TRUE(storage_->GetDB()->Put(storage_->DefaultWriteOptions(), cf, ns_key, bytes).ok());
 
   RecordingWriter writer;
-  Parser parser(storage_.get(), &writer);
+  Parser parser(storage_.get(), &writer, {});
   ASSERT_TRUE(parser.ParseFullDB().IsOK());
   auto stored_key_expire = use_64bit_encoding ? key_expire : Metadata::ExpireMsToS(key_expire) * 1000;
   std::vector<std::string> expected = {
@@ -135,7 +135,7 @@ TEST_P(Kvrocks2RedisParserTest, FullExportPreservesStringExpiration) {
 TEST_P(Kvrocks2RedisParserTest, InvalidHashDataAndWriterErrorsAreNotIgnored) {
   putHash("ns", "hash", HashSubkeyEncodingMode::kFieldExpiration, {{"field", "value", 0}});
   RecordingWriter writer;
-  Parser parser(storage_.get(), &writer);
+  Parser parser(storage_.get(), &writer, {});
   writer.fail = true;
   EXPECT_FALSE(parser.ParseFullDB().IsOK());
   writer.fail = false;

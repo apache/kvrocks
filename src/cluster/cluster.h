@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <memory>
@@ -80,7 +81,7 @@ class Cluster {
   Status SetSlotRangeImported(const SlotRange &slot_range);
   Status GetSlotsInfo(std::vector<SlotInfo> *slot_infos);
   Status GetClusterInfo(std::string *cluster_infos);
-  int64_t GetVersion() const { return version_; }
+  int64_t GetVersion() const { return version_.load(); }
   static bool IsValidSlot(int slot) { return slot >= 0 && slot < kClusterSlots; }
   bool IsNotMaster();
   bool IsWriteForbiddenSlot(int slot) const;
@@ -109,7 +110,8 @@ class Cluster {
   std::vector<std::string> binds_;
   int port_;
   int size_ = 0;
-  int64_t version_ = -1;
+  // Atomic since CLUSTERX HEALTH reads it without holding the works concurrency lock.
+  std::atomic<int64_t> version_ = -1;
   std::string myid_;
   std::shared_ptr<ClusterNode> myself_;
   ClusterNodes nodes_;

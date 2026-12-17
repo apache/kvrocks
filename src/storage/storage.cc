@@ -110,6 +110,30 @@ void Storage::CloseDB() {
   for (auto handle : cf_handles_) db_->DestroyColumnFamilyHandle(handle);
   db_->Close();
   db_ = nullptr;
+  resetWriteStallState();
+}
+
+void Storage::resetWriteStallState() {
+  write_stopped_cfs_ = 0;
+  write_delayed_cfs_ = 0;
+  cached_delayed_write_rate_ = 0;
+}
+
+void Storage::OnWriteStallConditionChanged(rocksdb::WriteStallCondition prev, rocksdb::WriteStallCondition cur) {
+  auto update = [](rocksdb::WriteStallCondition cond, int delta, std::atomic<int> &stopped, std::atomic<int> &delayed) {
+    if (cond == rocksdb::WriteStallCondition::kStopped) stopped.fetch_add(delta, std::memory_order_relaxed);
+    if (cond == rocksdb::WriteStallCondition::kDelayed) delayed.fetch_add(delta, std::memory_order_relaxed);
+  };
+  update(prev, -1, write_stopped_cfs_, write_delayed_cfs_);
+  update(cur, 1, write_stopped_cfs_, write_delayed_cfs_);
+}
+
+void Storage::RefreshCachedDelayedWriteRate() {
+  uint64_t rate = 0;
+  if (IsWriteDelayed() && !db_->GetIntProperty(rocksdb::DB::Properties::kActualDelayedWriteRate, &rate)) {
+    rate = 0;
+  }
+  cached_delayed_write_rate_.store(rate, std::memory_order_relaxed);
 }
 
 void Storage::SetWriteOptions(const Config::RocksDB::WriteOptions &config) {
@@ -289,6 +313,7 @@ Status Storage::CreateColumnFamilies(const rocksdb::Options &options) {
 Status Storage::Open(DBOpenMode mode) {
   auto guard = WriteLockGuard();
   db_closing_ = false;
+  resetWriteStallState();
 
   bool cache_index_and_filter_blocks = config_->rocks_db.cache_index_and_filter_blocks;
   size_t block_cache_size = config_->rocks_db.block_cache_size * MiB;

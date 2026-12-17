@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config.h"
@@ -35,8 +36,11 @@
 
 class Parser {
  public:
-  explicit Parser(engine::Storage *storage, Writer *writer)
-      : storage_(storage), writer_(writer), slot_id_encoded_(storage_->IsSlotIdEncoded()) {}
+  explicit Parser(engine::Storage *storage, Writer *writer, std::vector<std::string> namespaces)
+      : storage_(storage),
+        writer_(writer),
+        slot_id_encoded_(storage_->IsSlotIdEncoded()),
+        flush_all_targets_(std::move(namespaces)) {}
   ~Parser() = default;
 
   Status ParseFullDB();
@@ -46,6 +50,7 @@ class Parser {
   engine::Storage *storage_ = nullptr;
   Writer *writer_ = nullptr;
   bool slot_id_encoded_ = false;
+  std::vector<std::string> flush_all_targets_;
 
   Status parseSimpleKV(const Slice &ns_key, const Slice &value, uint64_t expire);
   Status parseComplexKV(const Slice &ns_key, const Metadata &metadata, const Slice &metadata_bytes);

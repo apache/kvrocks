@@ -149,6 +149,16 @@ std::string ComposeNamespaceKey(const Slice &ns, const Slice &key, bool slot_id_
   return ns_key;
 }
 
+std::pair<std::string, std::string> ComposeNamespaceKeyRange(const Slice &ns) {
+  auto begin = ComposeNamespaceKey(ns, "", false);
+
+  // the exclusive upper bound of the namespace key range.
+  auto end = begin;
+  while (!end.empty() && end.back() == char(0xff)) end.pop_back();
+  if (!end.empty()) ++end.back();
+  return {std::move(begin), std::move(end)};
+}
+
 std::string ComposeSlotKeyPrefix(const Slice &ns, int slotid) {
   std::string output;
 

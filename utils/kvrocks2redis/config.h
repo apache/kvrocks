@@ -53,6 +53,15 @@ struct Config {
   bool cluster_enabled = false;
 
   Status Load(std::string path);
+  std::vector<std::string> GetNamespaces() const {
+    std::vector<std::string> namespaces;
+    namespaces.reserve(tokens.size());
+    for (const auto &[ns, _] : tokens) {
+      namespaces.emplace_back(ns);
+    }
+    return namespaces;
+  }
+
   Config() = default;
   ~Config() = default;
 

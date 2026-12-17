@@ -249,9 +249,11 @@ class CommandGetRange : public Commander {
       return Status::OK();
     }
 
+    const bool reversed_negative_range = start_ < 0 && stop_ < 0 && start_ > stop_;
     if (start_ < 0) start_ = static_cast<int>(value.size()) + start_;
     if (stop_ < 0) stop_ = static_cast<int>(value.size()) + stop_;
     if (start_ < 0) start_ = 0;
+    if (stop_ < 0 && !reversed_negative_range && !value.empty()) stop_ = 0;
     if (stop_ > static_cast<int>(value.size())) stop_ = static_cast<int>(value.size());
     if (start_ > stop_) {
       *output = redis::BulkString("");

@@ -196,6 +196,32 @@ func TestReplicationTransferCommandsRequireAdminPermission(t *testing.T) {
 	}
 }
 
+func TestReplicationPSyncWithPipelinedCommands(t *testing.T) {
+	t.Parallel()
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	offset, err := strconv.ParseUint(util.FindInfoEntry(rdb, "master_repl_offset"), 10, 64)
+	require.NoError(t, err)
+
+	c := srv.NewTCPClient()
+	defer func() { require.NoError(t, c.Close()) }()
+
+	// Send PSYNC and the commands behind it in one write, so they are read in the same batch
+	require.NoError(t, c.Write(fmt.Sprintf("PSYNC %d\r\nPING\r\nSET foo bar\r\n", offset+1)))
+	c.MustRead(t, "+OK")
+
+	// The replication thread owns the connection after PSYNC,
+	// so the worker must not execute the commands queued behind it
+	require.Never(t, func() bool {
+		return rdb.Exists(ctx, "foo").Val() == 1
+	}, time.Second, 50*time.Millisecond)
+}
+
 func TestReplicationLoading(t *testing.T) {
 	t.Parallel()
 	srvA := util.StartServer(t, map[string]string{})

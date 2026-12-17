@@ -888,7 +888,11 @@ int RedisGenericCommand(lua_State *lua, int raise_error) {
   }
 
   std::string output;
-  s = conn->ExecuteCommand(*script_run_ctx->ctx, cmd_name, args, cmd.get(), &output);
+  if (conn->IsInExec()) {
+    s = conn->ExecuteCommandWithTxnSavepoint(*script_run_ctx->ctx, cmd_flags, args, cmd.get(), &output);
+  } else {
+    s = conn->ExecuteCommand(*script_run_ctx->ctx, cmd_name, args, cmd.get(), &output);
+  }
   if (!s) {
     PushError(lua, s.Msg().data());
     return raise_error ? RaiseError(lua) : 1;

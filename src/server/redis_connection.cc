@@ -485,6 +485,65 @@ static bool IsCmdForIndexing(uint64_t cmd_flags, CommandCategory cmd_cat) {
           cmd_cat == CommandCategory::Script || cmd_cat == CommandCategory::Function);
 }
 
+Status Connection::ExecuteCommandWithTxnSavepoint(engine::Context &ctx, uint64_t cmd_flags,
+                                                  const std::vector<std::string> &cmd_tokens, Commander *cmd,
+                                                  std::string *reply) {
+  auto attributes = cmd->GetAttributes();
+  auto cur_event_count = ctx.KeyspaceEventCount();
+
+  // For exec and scripts, set a savepoint for each write command.
+  bool use_savepoint = in_exec_ && (cmd_flags & kCmdWrite) && !(cmd_flags & kCmdSkipTxnSavepoint);
+  if (use_savepoint) {
+    auto s = srv_->storage->SetTxnSavepoint();
+    if (!s.IsOK()) return s;
+  }
+
+  std::vector<GlobalIndexer::RecordResult> index_records;
+  // The outer script command (e.g. EVAL) updates the indexes,
+  // while individual commands inside the script skip index updates.
+  if (!(in_script_ && use_savepoint) && !srv_->index_mgr.index_map.empty() && !srv_->GetConfig()->cluster_enabled &&
+      IsCmdForIndexing(cmd_flags, attributes->category)) {
+    attributes->ForEachKeyRange(
+        [&, this](const std::vector<std::string> &args, const CommandKeyRange &key_range) {
+          key_range.ForEachKey(
+              [&, this](const std::string &key) {
+                auto res = srv_->indexer.Record(ctx, key, ns_);
+                if (res.IsOK()) {
+                  index_records.push_back(*res);
+                } else if (!res.Is<Status::NoPrefixMatched>() && !res.Is<Status::TypeMismatched>()) {
+                  WARN("[connection] index recording failed for key: {}", key);
+                }
+              },
+              args);
+        },
+        cmd_tokens);
+  }
+
+  auto s = ExecuteCommand(ctx, attributes->name, cmd_tokens, cmd, reply);
+  // If a command with a savepoint fails, its writes will be rolled back below,
+  // so there is no need to update the indexes.
+  if (!use_savepoint || s.IsOK()) {
+    for (const auto &record : index_records) {
+      auto index_s = GlobalIndexer::Update(ctx, record);
+      if (index_s.IsOK() || index_s.Is<Status::TypeMismatched>()) continue;
+
+      WARN("[connection] index updating failed for key: {}", record.key);
+      if (use_savepoint) {
+        s = index_s;
+        break;
+      }
+    }
+  }
+
+  if (use_savepoint) {
+    if (auto savepoint_status = srv_->storage->FinishTxnSavepoint(/*keep_writes=*/s.IsOK()); !savepoint_status.IsOK()) {
+      s = savepoint_status;
+    }
+    if (!s.IsOK()) ctx.TruncateKeyspaceEvents(cur_event_count);
+  }
+  return s;
+}
+
 static bool IsCmdAllowedInStaleData(const std::string &cmd_name) {
   return cmd_name == "info" || cmd_name == "slaveof" || cmd_name == "config";
 }
@@ -495,6 +554,7 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
   const std::string &password = config->requirepass;
 
   while (!to_process_cmds->empty()) {
+    reply.clear();
     CommandTokens cmd_tokens = std::move(to_process_cmds->front());
     to_process_cmds->pop_front();
     if (cmd_tokens.empty()) continue;
@@ -664,36 +724,14 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
         ctx.EnableKeyspaceEventCollection(config->notify_keyspace_event_channels, config->notify_keyspace_event_types);
       }
 
-      std::vector<GlobalIndexer::RecordResult> index_records;
-      if (!srv_->index_mgr.index_map.empty() && IsCmdForIndexing(cmd_flags, attributes->category) &&
-          !config->cluster_enabled) {
-        attributes->ForEachKeyRange(
-            [&, this](const std::vector<std::string> &args, const CommandKeyRange &key_range) {
-              key_range.ForEachKey(
-                  [&, this](const std::string &key) {
-                    auto res = srv_->indexer.Record(ctx, key, ns_);
-                    if (res.IsOK()) {
-                      index_records.push_back(*res);
-                    } else if (!res.Is<Status::NoPrefixMatched>() && !res.Is<Status::TypeMismatched>()) {
-                      WARN("[connection] index recording failed for key: {}", key);
-                    }
-                  },
-                  args);
-            },
-            cmd_tokens);
-      }
-
-      s = ExecuteCommand(ctx, cmd_name, cmd_tokens, current_cmd.get(), &reply);
-      for (const auto &record : index_records) {
-        auto s = GlobalIndexer::Update(ctx, record);
-        if (!s.IsOK() && !s.Is<Status::TypeMismatched>()) {
-          WARN("[connection] index updating failed for key: {}", record.key);
-        }
-      }
+      s = ExecuteCommandWithTxnSavepoint(ctx, cmd_flags, cmd_tokens, current_cmd.get(), &reply);
       if (ctx.HasKeyspaceEvents()) {
         keyspace_events = ctx.TakeKeyspaceEvents();
       }
+      // A savepoint failure invalidates the transaction batch, so break.
+      if (in_exec_ && !srv_->storage->IsTxnBatchUsable()) break;
     }
+
     // Nested Lua and function commands reuse their outer context. Publish only after index updates and key unlocking.
     if (!keyspace_events.empty()) {
       queueOrPublishKeyspaceEvents(std::move(keyspace_events));
@@ -723,7 +761,6 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     srv_->UpdateWatchedKeysFromArgs(cmd_tokens, *attributes);
 
     if (!reply.empty()) Reply(reply);
-    reply.clear();
   }
 }
 

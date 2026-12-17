@@ -366,6 +366,20 @@ func basicTests(t *testing.T, rdb *redis.Client, ctx context.Context, enabledRES
 		rd.MustRead(t, "*0")
 	})
 
+	t.Run(fmt.Sprintf("Scores are replied in the shortest decimal form - %s", encoding), func(t *testing.T) {
+		rdb.Del(ctx, "ztmp")
+		rdb.ZAdd(ctx, "ztmp", redis.Z{Score: 0.1, Member: "a"}, redis.Z{Score: 1e-7, Member: "b"}, redis.Z{Score: 1e20, Member: "c"})
+		rd := newZsetTCPClient(t, srv, isRESP3)
+		require.NoError(t, rd.WriteArgs("zscore", "ztmp", "a"))
+		mustReadZsetReply(t, rd, isRESP3, []string{"$3", "0.1"}, []string{",0.1"})
+		require.NoError(t, rd.WriteArgs("zincrby", "ztmp", "0.2", "a"))
+		mustReadZsetReply(t, rd, isRESP3, []string{"$19", "0.30000000000000004"}, []string{",0.30000000000000004"})
+		require.NoError(t, rd.WriteArgs("zrange", "ztmp", "0", "-1", "withscores"))
+		mustReadZsetReply(t, rd, isRESP3,
+			[]string{"*6", "$1", "b", "$4", "1e-7", "$1", "a", "$19", "0.30000000000000004", "$1", "c", "$5", "1e+20"},
+			[]string{"*3", "*2", "$1", "b", ",1e-7", "*2", "$1", "a", ",0.30000000000000004", "*2", "$1", "c", ",1e+20"})
+	})
+
 	t.Run(fmt.Sprintf("ZPOPMAX basics - %s", encoding), func(t *testing.T) {
 		rdb.Del(ctx, "ztmp")
 		rdb.ZAdd(ctx, "ztmp", redis.Z{Score: 10, Member: "a"}, redis.Z{Score: 20, Member: "b"}, redis.Z{Score: 30, Member: "c"})

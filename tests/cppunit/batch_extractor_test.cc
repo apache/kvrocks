@@ -157,3 +157,54 @@ TEST_P(JsonBatchExtractorTest, ReplaysExpirationAndPersistence) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Encodings, JsonBatchExtractorTest, ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+class ExpirationLogBatchExtractorTest : public TestFixture, public ::testing::TestWithParam<bool> {};
+
+TEST_P(ExpirationLogBatchExtractorTest, IgnoresLogArgumentsWithoutAnExpireCommand) {
+  const bool slot_encoded = GetParam();
+  const auto ns_key = ComposeNamespaceKey("ns", "cf", slot_encoded);
+  const uint64_t expire = 4000000000000ULL;
+
+  Metadata metadata(kRedisCuckooFilter, true, true);
+  metadata.expire = expire;
+  std::string bytes;
+  metadata.Encode(&bytes);
+
+  // Cuckoo and bloom filter writes record string tags, and older WAL entries also carried a raw
+  // user key, so the extractor must not read those arguments as a command id.
+  for (const auto &log :
+       {redis::WriteBatchLogData(kRedisCuckooFilter), redis::WriteBatchLogData(kRedisCuckooFilter, {"add", "cf"}),
+        redis::WriteBatchLogData(kRedisBloomFilter, {"insert"})}) {
+    SCOPED_TRACE(log.Encode());
+    rocksdb::WriteBatch batch;
+    ASSERT_TRUE(batch.PutLogData(log.Encode()).ok());
+    ASSERT_TRUE(batch.Put(storage_->GetCFHandle(ColumnFamilyID::Metadata), ns_key, bytes).ok());
+
+    WriteBatchExtractor extractor(slot_encoded, -1, true);
+    ASSERT_TRUE(batch.Iterate(&extractor).ok());
+    EXPECT_TRUE(extractor.GetRESPCommands()->empty());
+  }
+}
+
+TEST_P(ExpirationLogBatchExtractorTest, ReplaysAnExpireLog) {
+  const bool slot_encoded = GetParam();
+  const auto ns_key = ComposeNamespaceKey("ns", "cf", slot_encoded);
+  const uint64_t expire = 4000000000000ULL;
+
+  Metadata metadata(kRedisCuckooFilter, true, true);
+  metadata.expire = expire;
+  std::string bytes;
+  metadata.Encode(&bytes);
+
+  rocksdb::WriteBatch batch;
+  ASSERT_TRUE(batch.PutLogData(redis::WriteBatchLogData(kRedisNone, {std::to_string(kRedisCmdExpire)}).Encode()).ok());
+  ASSERT_TRUE(batch.Put(storage_->GetCFHandle(ColumnFamilyID::Metadata), ns_key, bytes).ok());
+
+  WriteBatchExtractor extractor(slot_encoded, -1, true);
+  ASSERT_TRUE(batch.Iterate(&extractor).ok());
+  ASSERT_EQ(extractor.GetRESPCommands()->size(), 1);
+  EXPECT_EQ(extractor.GetRESPCommands()->at("ns"),
+            std::vector<std::string>{redis::ArrayOfBulkStrings({"PEXPIREAT", "cf", std::to_string(expire)})});
+}
+
+INSTANTIATE_TEST_SUITE_P(SlotEncoding, ExpirationLogBatchExtractorTest, ::testing::Bool());

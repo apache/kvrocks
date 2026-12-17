@@ -26,7 +26,7 @@ static uint64_t WrappedSignedBitfieldPlus(uint64_t value, int64_t incr, uint8_t 
   uint64_t res = value + static_cast<uint64_t>(incr);
   if (bits < 64) {
     auto mask = std::numeric_limits<uint64_t>::max() << bits;
-    if ((res & (1 << (bits - 1))) != 0) {
+    if ((res & (static_cast<uint64_t>(1) << (bits - 1))) != 0) {
       res |= mask;
     } else {
       res &= ~mask;
@@ -51,7 +51,7 @@ StatusOr<bool> SignedBitfieldPlus(uint64_t value, int64_t incr, uint8_t bits, Bi
 
   int64_t signed_value = CastToSignedWithoutBitChanges(value);
   int64_t max_incr = CastToSignedWithoutBitChanges(static_cast<uint64_t>(max) - value);
-  int64_t min_incr = min - signed_value;
+  int64_t min_incr = CastToSignedWithoutBitChanges(static_cast<uint64_t>(min) - value);
 
   if (signed_value > max || (bits != 64 && incr > max_incr) || (signed_value >= 0 && incr >= 0 && incr > max_incr)) {
     if (overflow == BitfieldOverflowBehavior::kWrap) {

@@ -388,7 +388,7 @@ redis::Connection *Worker::removeConnection(int fd) {
 // when reducing the number of workers.
 //
 // To make it simple, we do not migrate connections that are blocked on a key
-// or stream, or that are paused (CLIENT PAUSE). Such connections stay on the
+// or stream, that are paused (CLIENT PAUSE), or that use TLS. Such connections stay on the
 // worker being shut down and will be closed when it stops.
 void Worker::MigrateConnection(Worker *target, redis::Connection *conn) {
   if (!target || !conn) return;
@@ -411,11 +411,17 @@ void Worker::MigrateConnection(Worker *target, redis::Connection *conn) {
 
   // remove the connection from current worker
   DetachConnection(conn);
+  // Move the bufferevent before adding the connection to the target worker, so a failure
+  // here closes a connection that no worker holds or counts.
+  if (bufferevent_base_set(target->base_, bev) != 0) {
+    ERROR("[worker] Failed to move connection {} to another worker, closing it", conn->GetAddr());
+    conn->Close();
+    return;
+  }
   if (!target->AddConnection(conn).IsOK()) {
     conn->Close();
     return;
   }
-  bufferevent_base_set(target->base_, bev);
   conn->SetCB(bev);
   // SetOwner before bufferevent_enable so callbacks see the correct owner.
   conn->SetOwner(target);

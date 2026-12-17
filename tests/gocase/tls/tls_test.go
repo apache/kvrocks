@@ -20,8 +20,10 @@
 package tls
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -148,6 +150,125 @@ func TestTLS(t *testing.T) {
 
 		require.NoError(t, rdb.ConfigSet(ctx, "tls-protocols", "").Err())
 		require.NoError(t, rdb.ConfigSet(ctx, "tls-ciphers", "DEFAULT").Err())
+	})
+}
+
+// Lowering `workers` removes workers and moves their connections to the remaining ones
+// (Worker::MigrateConnection). TLS connections can't be moved between event loops, so they
+// stay on their worker and are closed when it's freed, like subscribed or blocked clients.
+// A removed worker's event loop runs for up to 10 more seconds and is then freed by the
+// server cron, so connections are checked both right after the change and after that.
+func TestTLSConnectionMigration(t *testing.T) {
+	if !util.TLSEnable() {
+		t.Skip("TLS tests run only if tls enabled.")
+	}
+
+	ctx := context.Background()
+
+	srv := util.StartTLSServer(t, map[string]string{"workers": "4"})
+	defer srv.Close()
+
+	defaultTLSConfig, err := util.DefaultTLSConfig()
+	require.NoError(t, err)
+
+	admin := srv.NewClient()
+	defer func() { require.NoError(t, admin.Close()) }()
+
+	// Raw connections are used because go-redis silently replaces a pooled connection
+	// that the server has closed, which would hide the closes this test looks for.
+	type rawConn struct {
+		c net.Conn
+		r *bufio.Reader
+	}
+	ping := func(rc *rawConn) (time.Duration, error) {
+		start := time.Now()
+		require.NoError(t, rc.c.SetDeadline(start.Add(2*time.Second)))
+		if _, err := rc.c.Write([]byte("*1\r\n$4\r\nPING\r\n")); err != nil {
+			return time.Since(start), err
+		}
+		line, err := rc.r.ReadString('\n')
+		if err == nil && line != "+PONG\r\n" {
+			err = fmt.Errorf("unexpected reply %q", line)
+		}
+		return time.Since(start), err
+	}
+
+	// Which worker accepts a connection is up to the kernel, so open enough connections
+	// that some are certain to be on the workers being removed.
+	const numConns = 16
+	openConns := func(dial func() (net.Conn, error)) []*rawConn {
+		conns := make([]*rawConn, 0, numConns)
+		for i := 0; i < numConns; i++ {
+			c, err := dial()
+			require.NoError(t, err)
+			rc := &rawConn{c: c, r: bufio.NewReader(c)}
+			_, err = ping(rc)
+			require.NoError(t, err)
+			conns = append(conns, rc)
+		}
+		return conns
+	}
+	tlsConns := openConns(func() (net.Conn, error) { return tls.Dial("tcp", srv.TLSAddr(), defaultTLSConfig) })
+	plainConns := openConns(func() (net.Conn, error) { return net.Dial("tcp", srv.HostPort()) })
+	defer func() {
+		for _, rc := range append(tlsConns, plainConns...) {
+			_ = rc.c.Close()
+		}
+	}()
+
+	requireAllAnswer := func(t *testing.T, name string, conns []*rawConn) {
+		var failed []string
+		for i, rc := range conns {
+			if _, err := ping(rc); err != nil {
+				failed = append(failed, fmt.Sprintf("#%d: %v", i, err))
+			}
+		}
+		require.Empty(t, failed, "%s connections that stopped answering", name)
+	}
+
+	require.NoError(t, admin.ConfigSet(ctx, "workers", "1").Err())
+
+	t.Run("TLS: connections answer right after workers are removed", func(t *testing.T) {
+		requireAllAnswer(t, "plain", plainConns)
+		requireAllAnswer(t, "TLS", tlsConns)
+	})
+
+	// Wait out the removed workers' 10s graceful stop and the 5s cron that frees them.
+	// Nothing observable marks that point, so a fixed wait is used.
+	time.Sleep(20 * time.Second)
+
+	t.Run("TLS: connections on removed workers are closed, not left hanging", func(t *testing.T) {
+		requireAllAnswer(t, "plain", plainConns)
+
+		closed := 0
+		var hung []string
+		for i, rc := range tlsConns {
+			elapsed, err := ping(rc)
+			if err == nil {
+				continue
+			}
+			var netErr net.Error
+			if (errors.As(err, &netErr) && netErr.Timeout()) || elapsed >= time.Second {
+				hung = append(hung, fmt.Sprintf("#%d after %v: %v", i, elapsed.Round(time.Millisecond), err))
+				continue
+			}
+			closed++
+		}
+		require.Empty(t, hung, "TLS connections that neither answered nor were closed")
+		require.Positive(t, closed, "no TLS connection was on a removed worker")
+		t.Logf("%d of %d TLS connections were closed with their worker", closed, numConns)
+	})
+
+	t.Run("TLS: server survives closing the TLS connections", func(t *testing.T) {
+		for _, rc := range tlsConns {
+			_ = rc.c.Close()
+		}
+		require.Eventually(t, func() bool {
+			return admin.Ping(ctx).Val() == "PONG"
+		}, 5*time.Second, 100*time.Millisecond)
+		c := srv.NewClientWithOption(&redis.Options{TLSConfig: defaultTLSConfig, Addr: srv.TLSAddr()})
+		defer func() { _ = c.Close() }()
+		require.Equal(t, "PONG", c.Ping(ctx).Val())
 	})
 }
 

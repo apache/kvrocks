@@ -842,7 +842,8 @@ ReplicationThread::CBState ReplicationThread::fullSyncReadCB(bufferevent *bev) {
         auto s = engine::Storage::ReplDataManager::ParseMetaAndSave(storage_, fullsync_meta_id_, input, &meta);
         if (!s.IsOK()) {
           ERROR("[replication] Failed to parse meta and save: {}", s.Msg());
-          return CBState::AGAIN;
+          fullsync_state_ = kFetchMetaID;
+          return CBState::RESTART;
         }
         target_dir = srv_->GetConfig()->backup_sync_dir;
       } else {

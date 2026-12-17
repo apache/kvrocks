@@ -411,12 +411,35 @@ class RecordingSyncEnv : public rocksdb::EnvWrapper {
 
   rocksdb::Status RenameFile(const std::string &src, const std::string &dst) override {
     events_.push_back("rename:" + src + "->" + dst);
+    if (fail_next_rename_ && src == fail_rename_src_ && dst == fail_rename_dst_) {
+      fail_next_rename_ = false;
+      return rocksdb::Status::IOError("injected rename failure");
+    }
     return target()->RenameFile(src, dst);
+  }
+
+  rocksdb::Status LockFile(const std::string &fname, rocksdb::FileLock **lock) override {
+    events_.push_back("lock:" + fname);
+    return target()->LockFile(fname, lock);
+  }
+
+  rocksdb::Status DeleteFile(const std::string &fname) override {
+    events_.push_back("delete:" + fname);
+    return target()->DeleteFile(fname);
   }
 
   const std::vector<std::string> &Events() const { return events_; }
   void ClearEvents() { events_.clear(); }
   void SetFailNextFileFsync(bool fail) { fail_next_file_fsync_ = fail; }
+  void SetFailNextDirFsync(const std::string &dir) {
+    fail_next_dir_fsync_ = true;
+    fail_dir_fsync_target_ = dir;
+  }
+  void SetFailNextRename(const std::string &src, const std::string &dst) {
+    fail_next_rename_ = true;
+    fail_rename_src_ = src;
+    fail_rename_dst_ = dst;
+  }
 
  private:
   class RecordingWritableFile : public rocksdb::WritableFileWrapper {
@@ -451,6 +474,12 @@ class RecordingSyncEnv : public rocksdb::EnvWrapper {
 
     rocksdb::Status Fsync() override {
       env_->events_.push_back("dir_fsync:" + name_);
+      if (env_->fail_next_dir_fsync_ &&
+          (env_->fail_dir_fsync_target_.empty() || env_->fail_dir_fsync_target_ == name_)) {
+        env_->fail_next_dir_fsync_ = false;
+        env_->fail_dir_fsync_target_.clear();
+        return rocksdb::Status::IOError("injected dir fsync failure");
+      }
       return rocksdb::DirectoryWrapper::Fsync();
     }
 
@@ -462,12 +491,31 @@ class RecordingSyncEnv : public rocksdb::EnvWrapper {
 
   std::vector<std::string> events_;
   bool fail_next_file_fsync_ = false;
+  bool fail_next_dir_fsync_ = false;
+  std::string fail_dir_fsync_target_;
+  bool fail_next_rename_ = false;
+  std::string fail_rename_src_;
+  std::string fail_rename_dst_;
 };
 
+int FindEventIndexAfter(const std::vector<std::string> &events, const std::string &target, size_t start_idx) {
+  for (size_t i = start_idx; i < events.size(); ++i) {
+    if (events[i] == target) return static_cast<int>(i);
+  }
+  return -1;
+}
+
 int FindEventIndex(const std::vector<std::string> &events, const std::string &target) {
-  auto it = std::find(events.begin(), events.end(), target);
-  if (it == events.end()) return -1;
-  return static_cast<int>(std::distance(events.begin(), it));
+  return FindEventIndexAfter(events, target, 0);
+}
+
+int FindEventPrefixIndexAfter(const std::vector<std::string> &events, const std::string &prefix, size_t start_idx) {
+  for (size_t i = start_idx; i < events.size(); ++i) {
+    if (events[i].compare(0, prefix.size(), prefix) == 0) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
 }
 
 }  // namespace
@@ -564,9 +612,11 @@ TEST(Storage, RestoreFromCheckpointFsyncsDirectories) {
   CLIOptions replica_opts;
   replica_opts.cli_options.emplace_back("dir", test_dir + "/replica");
   ASSERT_TRUE(replica_cfg.Load(replica_opts).IsOK());
-  replica_cfg.db_dir = test_dir + "/replica_db";
+  std::filesystem::create_directory(test_dir + "/sync", ec);
+  ASSERT_FALSE(ec);
+  replica_cfg.db_dir = test_dir + "/replica/db";
   replica_cfg.checkpoint_dir = test_dir + "/replica_cp";
-  replica_cfg.sync_checkpoint_dir = test_dir + "/sync_checkpoint";
+  replica_cfg.sync_checkpoint_dir = test_dir + "/sync/checkpoint";
   replica_cfg.backup_dir = test_dir + "/backup";
   replica_cfg.slot_id_encoded = false;
 
@@ -580,8 +630,8 @@ TEST(Storage, RestoreFromCheckpointFsyncsDirectories) {
     const std::string filename = entry.path().filename().string();
     std::ifstream ifs(entry.path(), std::ios::binary);
     std::string contents((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    auto wf = engine::Storage::ReplDataManager::NewTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
-                                                           filename);
+    auto wf =
+        engine::Storage::ReplDataManager::NewTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir, filename);
     ASSERT_TRUE(wf);
     ASSERT_TRUE(wf->Append(contents).ok());
     ASSERT_TRUE(engine::Storage::ReplDataManager::CommitTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
@@ -589,23 +639,224 @@ TEST(Storage, RestoreFromCheckpointFsyncsDirectories) {
                     .IsOK());
   }
 
-  sync_env.ClearEvents();
   replica_storage->CloseDB();
+  sync_env.ClearEvents();
   ASSERT_TRUE(replica_storage->RestoreFromCheckpoint().IsOK());
 
   int rename_idx =
       FindEventIndex(sync_env.Events(), "rename:" + replica_cfg.sync_checkpoint_dir + "->" + replica_cfg.db_dir);
-  int db_dir_fsync_idx = FindEventIndex(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir);
-  int parent_dir_fsync_idx = FindEventIndex(sync_env.Events(), "dir_fsync:" + test_dir);
   ASSERT_GE(rename_idx, 0);
+  size_t after_rename = static_cast<size_t>(rename_idx + 1);
+  int db_dir_fsync_idx = FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir, after_rename);
+  int db_parent_dir_fsync_idx =
+      FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + test_dir + "/replica", after_rename);
+  int cp_parent_dir_fsync_idx = FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + test_dir + "/sync", after_rename);
+  int open_lock_idx = FindEventIndexAfter(sync_env.Events(), "lock:" + replica_cfg.db_dir + "/LOCK", after_rename);
+  int tmp_delete_idx =
+      FindEventPrefixIndexAfter(sync_env.Events(), "delete:" + replica_cfg.db_dir + ".tmp/", after_rename);
   ASSERT_GE(db_dir_fsync_idx, 0);
-  ASSERT_GE(parent_dir_fsync_idx, 0);
+  ASSERT_GE(db_parent_dir_fsync_idx, 0);
+  ASSERT_GE(cp_parent_dir_fsync_idx, 0);
+  ASSERT_GE(open_lock_idx, 0);
+  ASSERT_GE(tmp_delete_idx, 0);
   EXPECT_LT(rename_idx, db_dir_fsync_idx);
-  EXPECT_LT(rename_idx, parent_dir_fsync_idx);
+  EXPECT_LT(rename_idx, db_parent_dir_fsync_idx);
+  EXPECT_LT(rename_idx, cp_parent_dir_fsync_idx);
+  EXPECT_LT(db_dir_fsync_idx, open_lock_idx);
+  EXPECT_LT(db_parent_dir_fsync_idx, open_lock_idx);
+  EXPECT_LT(cp_parent_dir_fsync_idx, open_lock_idx);
+  EXPECT_LT(db_dir_fsync_idx, tmp_delete_idx);
+  EXPECT_LT(db_parent_dir_fsync_idx, tmp_delete_idx);
+  EXPECT_LT(cp_parent_dir_fsync_idx, tmp_delete_idx);
 
   auto ctx = engine::Context(replica_storage.get());
   auto *replica_meta_cf = replica_storage->GetCFHandle(ColumnFamilyID::Metadata);
   std::string got;
   ASSERT_TRUE(replica_storage->Get(ctx, ctx.GetReadOptions(), replica_meta_cf, "checkpoint-key", &got).ok());
   EXPECT_EQ(got, "checkpoint-val");
+}
+
+TEST(Storage, MkdirRecursivelyRetriesParentFsyncAfterFailure) {
+  const std::string test_dir = "test_mkdir_retry_fsync";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directory(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  Config config;
+  CLIOptions opts;
+  opts.cli_options.emplace_back("dir", test_dir + "/data");
+  ASSERT_TRUE(config.Load(opts).IsOK());
+  config.backup_sync_dir = test_dir + "/backup_for_sync";
+  config.slot_id_encoded = false;
+
+  RecordingSyncEnv sync_env(rocksdb::Env::Default());
+  engine::Storage storage(&config, &sync_env);
+
+  sync_env.SetFailNextDirFsync(config.backup_sync_dir);
+  auto wf = engine::Storage::ReplDataManager::NewTmpFile(&storage, config.backup_sync_dir, "meta/1");
+  EXPECT_FALSE(wf);
+  EXPECT_TRUE(std::filesystem::exists(config.backup_sync_dir + "/meta"));
+
+  sync_env.ClearEvents();
+  wf = engine::Storage::ReplDataManager::NewTmpFile(&storage, config.backup_sync_dir, "meta/1");
+  ASSERT_TRUE(wf);
+  EXPECT_GE(FindEventIndex(sync_env.Events(), "dir_fsync:" + config.backup_sync_dir), 0);
+  ASSERT_TRUE(wf->Close().ok());
+}
+
+TEST(Storage, RestoreFromCheckpointRollsBackAndFsyncsOnDirFsyncFailure) {
+  const std::string test_dir = "test_restore_checkpoint_rollback";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directory(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  const std::string raw_checkpoint_dir = test_dir + "/raw_checkpoint";
+  {
+    Config master_cfg;
+    CLIOptions master_opts;
+    master_opts.cli_options.emplace_back("dir", test_dir + "/master");
+    ASSERT_TRUE(master_cfg.Load(master_opts).IsOK());
+    master_cfg.db_dir = test_dir + "/master_db";
+    master_cfg.slot_id_encoded = false;
+    auto master_storage = std::make_unique<engine::Storage>(&master_cfg);
+    ASSERT_TRUE(master_storage->Open().IsOK());
+
+    rocksdb::Checkpoint *cp_ptr = nullptr;
+    ASSERT_TRUE(rocksdb::Checkpoint::Create(master_storage->GetDB(), &cp_ptr).ok());
+    std::unique_ptr<rocksdb::Checkpoint> cp(cp_ptr);
+    ASSERT_TRUE(cp->CreateCheckpoint(raw_checkpoint_dir).ok());
+  }
+
+  Config replica_cfg;
+  CLIOptions replica_opts;
+  replica_opts.cli_options.emplace_back("dir", test_dir + "/replica");
+  ASSERT_TRUE(replica_cfg.Load(replica_opts).IsOK());
+  replica_cfg.db_dir = test_dir + "/replica/db";
+  replica_cfg.sync_checkpoint_dir = test_dir + "/sync_checkpoint";
+  replica_cfg.slot_id_encoded = false;
+
+  RecordingSyncEnv sync_env(rocksdb::Env::Default());
+  auto replica_storage = std::make_unique<engine::Storage>(&replica_cfg, &sync_env);
+  ASSERT_TRUE(replica_storage->Open().IsOK());
+
+  {
+    auto ctx = engine::Context(replica_storage.get());
+    auto *meta_cf = replica_storage->GetCFHandle(ColumnFamilyID::Metadata);
+    rocksdb::WriteBatch batch;
+    batch.Put(meta_cf, "old-key", "old-val");
+    ASSERT_TRUE(replica_storage->Write(ctx, rocksdb::WriteOptions(), &batch).ok());
+  }
+
+  for (const auto &entry : std::filesystem::directory_iterator(raw_checkpoint_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string filename = entry.path().filename().string();
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    std::string contents((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    auto wf =
+        engine::Storage::ReplDataManager::NewTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir, filename);
+    ASSERT_TRUE(wf);
+    ASSERT_TRUE(wf->Append(contents).ok());
+    ASSERT_TRUE(engine::Storage::ReplDataManager::CommitTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
+                                                                filename, std::move(wf))
+                    .IsOK());
+  }
+
+  replica_storage->CloseDB();
+  sync_env.ClearEvents();
+  sync_env.SetFailNextDirFsync(replica_cfg.db_dir);
+  EXPECT_FALSE(replica_storage->RestoreFromCheckpoint().IsOK());
+
+  int rollback_rename_idx =
+      FindEventIndex(sync_env.Events(), "rename:" + replica_cfg.db_dir + ".tmp->" + replica_cfg.db_dir);
+  ASSERT_GE(rollback_rename_idx, 0);
+  size_t after_rollback_rename = static_cast<size_t>(rollback_rename_idx + 1);
+  int rollback_db_fsync_idx =
+      FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir, after_rollback_rename);
+  int rollback_parent_fsync_idx =
+      FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + test_dir + "/replica", after_rollback_rename);
+  int reopen_lock_idx =
+      FindEventIndexAfter(sync_env.Events(), "lock:" + replica_cfg.db_dir + "/LOCK", after_rollback_rename);
+  ASSERT_GE(rollback_db_fsync_idx, 0);
+  ASSERT_GE(rollback_parent_fsync_idx, 0);
+  ASSERT_GE(reopen_lock_idx, 0);
+  EXPECT_LT(rollback_rename_idx, rollback_db_fsync_idx);
+  EXPECT_LT(rollback_rename_idx, rollback_parent_fsync_idx);
+  EXPECT_LT(rollback_db_fsync_idx, reopen_lock_idx);
+  EXPECT_LT(rollback_parent_fsync_idx, reopen_lock_idx);
+
+  ASSERT_NE(replica_storage->GetDB(), nullptr);
+  auto ctx = engine::Context(replica_storage.get());
+  auto *replica_meta_cf = replica_storage->GetCFHandle(ColumnFamilyID::Metadata);
+  std::string got;
+  ASSERT_TRUE(replica_storage->Get(ctx, ctx.GetReadOptions(), replica_meta_cf, "old-key", &got).ok());
+  EXPECT_EQ(got, "old-val");
+}
+
+TEST(Storage, RestoreFromCheckpointPreservesTmpAndKeepsClosedOnRollbackRenameFailure) {
+  const std::string test_dir = "test_restore_checkpoint_rollback_fail";
+  std::error_code ec;
+  std::filesystem::remove_all(test_dir, ec);
+  ASSERT_FALSE(ec);
+  std::filesystem::create_directory(test_dir, ec);
+  ASSERT_FALSE(ec);
+  auto cleanup = MakeDBDirCleanup(test_dir);
+
+  const std::string raw_checkpoint_dir = test_dir + "/raw_checkpoint";
+  {
+    Config master_cfg;
+    CLIOptions master_opts;
+    master_opts.cli_options.emplace_back("dir", test_dir + "/master");
+    ASSERT_TRUE(master_cfg.Load(master_opts).IsOK());
+    master_cfg.db_dir = test_dir + "/master_db";
+    master_cfg.slot_id_encoded = false;
+    auto master_storage = std::make_unique<engine::Storage>(&master_cfg);
+    ASSERT_TRUE(master_storage->Open().IsOK());
+
+    rocksdb::Checkpoint *cp_ptr = nullptr;
+    ASSERT_TRUE(rocksdb::Checkpoint::Create(master_storage->GetDB(), &cp_ptr).ok());
+    std::unique_ptr<rocksdb::Checkpoint> cp(cp_ptr);
+    ASSERT_TRUE(cp->CreateCheckpoint(raw_checkpoint_dir).ok());
+  }
+
+  Config replica_cfg;
+  CLIOptions replica_opts;
+  replica_opts.cli_options.emplace_back("dir", test_dir + "/replica");
+  ASSERT_TRUE(replica_cfg.Load(replica_opts).IsOK());
+  replica_cfg.db_dir = test_dir + "/replica/db";
+  replica_cfg.sync_checkpoint_dir = test_dir + "/sync_checkpoint";
+  replica_cfg.slot_id_encoded = false;
+
+  RecordingSyncEnv sync_env(rocksdb::Env::Default());
+  auto replica_storage = std::make_unique<engine::Storage>(&replica_cfg, &sync_env);
+  ASSERT_TRUE(replica_storage->Open().IsOK());
+
+  for (const auto &entry : std::filesystem::directory_iterator(raw_checkpoint_dir)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string filename = entry.path().filename().string();
+    std::ifstream ifs(entry.path(), std::ios::binary);
+    std::string contents((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    auto wf =
+        engine::Storage::ReplDataManager::NewTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir, filename);
+    ASSERT_TRUE(wf);
+    ASSERT_TRUE(wf->Append(contents).ok());
+    ASSERT_TRUE(engine::Storage::ReplDataManager::CommitTmpFile(replica_storage.get(), replica_cfg.sync_checkpoint_dir,
+                                                                filename, std::move(wf))
+                    .IsOK());
+  }
+
+  replica_storage->CloseDB();
+  sync_env.ClearEvents();
+  sync_env.SetFailNextDirFsync(replica_cfg.db_dir);
+  sync_env.SetFailNextRename(replica_cfg.db_dir + ".tmp", replica_cfg.db_dir);
+  EXPECT_FALSE(replica_storage->RestoreFromCheckpoint().IsOK());
+
+  EXPECT_EQ(replica_storage->GetDB(), nullptr);
+  EXPECT_TRUE(std::filesystem::exists(replica_cfg.db_dir + ".tmp"));
+  EXPECT_FALSE(std::filesystem::exists(replica_cfg.db_dir));
 }

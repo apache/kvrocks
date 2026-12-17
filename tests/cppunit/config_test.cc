@@ -41,6 +41,8 @@ TEST(Config, GetAndSet) {
       {"log-level", "info"},
       {"timeout", "1000"},
       {"maxclients", "2000"},
+      {"maxclients-reserved", "128"},
+      {"priority-subnets", "10.0.0.0/8 192.168.1.0/24"},
       {"max-backup-to-keep", "1"},
       {"max-backup-keep-hours", "4000"},
       {"requirepass", "mytest_requirepass"},
@@ -218,6 +220,43 @@ TEST(Config, LoadRocksDBDictionaryCompressionOptions) {
   ASSERT_EQ(rewritten_config.rocks_db.compression_max_dict_bytes, 16384U);
   ASSERT_EQ(rewritten_config.rocks_db.compression_zstd_max_train_bytes, 262144U);
 
+  unlink(path);
+}
+
+TEST(Config, PrioritySubnets) {
+  const char *path = "test.conf";
+  unlink(path);
+
+  Config config;
+  ASSERT_TRUE(config.GetPrioritySubnets()->empty());
+
+  ASSERT_TRUE(config.Set(nullptr, "priority-subnets", "10.0.0.0/8, ::1").IsOK());
+  auto subnets = config.GetPrioritySubnets();
+  ASSERT_EQ(subnets->size(), 2);
+  ASSERT_TRUE(util::MatchIpSubnet("10.1.2.3", *subnets));
+  ASSERT_TRUE(util::MatchIpSubnet("::1", *subnets));
+
+  // An invalid value is rejected and the previous value is kept
+  auto s = config.Set(nullptr, "priority-subnets", "10.0.0.0/8 not-a-cidr");
+  ASSERT_FALSE(s.IsOK());
+  ASSERT_NE(s.Msg().find("Invalid IP address or CIDR subnet in priority-subnets"), std::string::npos);
+  std::vector<std::string> values;
+  config.Get("priority-subnets", &values);
+  ASSERT_EQ(values.size(), 2);
+  ASSERT_EQ(values[1], "10.0.0.0/8, ::1");
+  ASSERT_EQ(config.GetPrioritySubnets()->size(), 2);
+
+  ASSERT_TRUE(config.Set(nullptr, "priority-subnets", "").IsOK());
+  ASSERT_TRUE(config.GetPrioritySubnets()->empty());
+
+  // An invalid value in the config file fails the load
+  std::ofstream output_file(path, std::ios::out);
+  output_file << "priority-subnets \"10.0.0.0/33\"\n";
+  output_file.close();
+  Config invalid_config;
+  s = invalid_config.Load(CLIOptions(path));
+  ASSERT_FALSE(s.IsOK());
+  ASSERT_NE(s.Msg().find("Invalid IP address or CIDR subnet in priority-subnets"), std::string::npos);
   unlink(path);
 }
 

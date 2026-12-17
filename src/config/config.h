@@ -26,6 +26,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "config_type.h"
 #include "cron.h"
 #include "keyspace_events.h"
+#include "net_util.h"
 #include "spdlog/common.h"
 #include "status.h"
 #include "storage/redis_metadata.h"
@@ -127,6 +129,7 @@ struct Config {
   spdlog::level::level_enum log_level = spdlog::level::info;
   int backlog = 511;
   int maxclients = 10000;
+  int maxclients_reserved = 0;
   ClientOutputBufferLimit client_output_buffer_limits[static_cast<size_t>(ClientKind::kCount)];
 
   ClientOutputBufferLimit &GetClientOutputBufferLimit(ClientKind kind) {
@@ -304,6 +307,9 @@ struct Config {
 
   mutable std::mutex backup_mu;
 
+  // Returns an immutable snapshot of the parsed priority-subnets. It's never null.
+  std::shared_ptr<const std::vector<util::Subnet>> GetPrioritySubnets() const;
+
   std::string NodesFilePath() const;
   Status Rewrite(const std::map<std::string, std::string> &tokens);
   Status Load(const CLIOptions &path);
@@ -327,6 +333,10 @@ struct Config {
   std::string profiling_sample_commands_str_;
   std::string client_output_buffer_limit_str_;
   std::string notify_keyspace_events_str_;
+  std::string priority_subnets_str_;
+  mutable std::mutex priority_subnets_mu_;
+  std::shared_ptr<const std::vector<util::Subnet>> priority_subnets_ =
+      std::make_shared<const std::vector<util::Subnet>>();
   std::map<std::string, std::unique_ptr<ConfigField>> fields_;
   std::vector<std::string> rename_command_;
   std::string histogram_bucket_boundaries_str_;

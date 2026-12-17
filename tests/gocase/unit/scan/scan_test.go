@@ -506,6 +506,36 @@ func ScanTest(t *testing.T, rdb *redis.Client, ctx context.Context) {
 
 	})
 
+	t.Run("SCAN delete cursor key between iterations", func(t *testing.T) {
+		require.NoError(t, rdb.FlushDB(ctx).Err())
+		const total = 50
+		expected := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			key := fmt.Sprintf("scan-del:%04d", i)
+			expected = append(expected, key)
+			require.NoError(t, rdb.Set(ctx, key, "x", 0).Err())
+		}
+
+		var deleted []string
+		c := "0"
+		for {
+			cursor, keys := scan(t, rdb, c, "match", "scan-del:*", "count", 5)
+			if len(keys) > 0 {
+				require.NoError(t, rdb.Unlink(ctx, keys...).Err())
+				deleted = append(deleted, keys...)
+			}
+			c = cursor
+			if c == "0" {
+				break
+			}
+		}
+
+		slices.Sort(deleted)
+		deleted = slices.Compact(deleted)
+		require.Equal(t, expected, deleted)
+		require.Empty(t, scanAll(t, rdb, "match", "scan-del:*"))
+	})
+
 }
 
 // SCAN of Kvrocks returns _cursor instead of cursor. Thus, redis.Client Scan can fail with

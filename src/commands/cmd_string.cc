@@ -245,16 +245,18 @@ class CommandGetRange : public Commander {
     }
 
     if (s.IsNotFound()) {
-      *output = conn->NilString();
+      *output = redis::BulkString("");
       return Status::OK();
     }
 
+    const bool reversed_negative_range = start_ < 0 && stop_ < 0 && start_ > stop_;
     if (start_ < 0) start_ = static_cast<int>(value.size()) + start_;
     if (stop_ < 0) stop_ = static_cast<int>(value.size()) + stop_;
     if (start_ < 0) start_ = 0;
+    if (stop_ < 0 && !reversed_negative_range && !value.empty()) stop_ = 0;
     if (stop_ > static_cast<int>(value.size())) stop_ = static_cast<int>(value.size());
     if (start_ > stop_) {
-      *output = conn->NilString();
+      *output = redis::BulkString("");
     } else {
       *output = redis::BulkString(value.substr(start_, stop_ - start_ + 1));
     }

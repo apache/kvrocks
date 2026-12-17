@@ -374,7 +374,8 @@ rocksdb::Status Database::Scan(engine::Context &ctx, const std::string &cursor, 
       iter->Seek(ns_prefix);
     } else {
       iter->Seek(ns_cursor);
-      if (iter->Valid()) {
+      // Only skip the cursor key if it still exists; if deleted, Seek already points to the next key.
+      if (iter->Valid() && iter->key() == ns_cursor) {
         iter->Next();
       }
     }

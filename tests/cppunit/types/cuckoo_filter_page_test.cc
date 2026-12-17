@@ -92,6 +92,25 @@ class RedisCuckooPageCacheTest : public TestBase {
   std::string ns_key_;
 };
 
+TEST(CuckooDumpPayloadTest, EncodesPageHeadersAndBytes) {
+  std::string data;
+  redis::CuckooDumpPayload payload;
+  payload.AppendPage(2, 5, rocksdb::Slice("page-1"));
+  payload.AppendPage(3, 7, rocksdb::Slice("page-2"));
+  data = payload.Data();
+
+  ASSERT_EQ(data.substr(0, redis::kCuckooFilterDumpMagic.size()), redis::kCuckooFilterDumpMagic);
+  EXPECT_EQ(static_cast<uint8_t>(data[redis::kCuckooFilterDumpMagic.size()]), redis::kCuckooFilterDumpFormatVersion);
+  size_t offset = redis::kCuckooFilterDumpPayloadHeaderSize;
+  EXPECT_EQ(DecodeFixed16(data.data() + offset), 2U);
+  EXPECT_EQ(DecodeFixed32(data.data() + offset + sizeof(uint16_t)), 5U);
+  EXPECT_EQ(data.substr(offset + redis::kCuckooFilterDumpPageHeaderSize, 6), "page-1");
+  offset += redis::kCuckooFilterDumpPageHeaderSize + 6;
+  EXPECT_EQ(DecodeFixed16(data.data() + offset), 3U);
+  EXPECT_EQ(DecodeFixed32(data.data() + offset + sizeof(uint16_t)), 7U);
+  EXPECT_EQ(data.substr(offset + redis::kCuckooFilterDumpPageHeaderSize), "page-2");
+}
+
 TEST_F(RedisCuckooPageCacheTest, TryInsertWritesSmallPage) {
   auto metadata = makeMetadata(4);
   redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
@@ -188,6 +207,95 @@ TEST_F(RedisCuckooPageCacheTest, PrefetchBucketsOnDifferentPagesLoadsBothPages) 
   s = pages.GetBucketSlot(0, 1025, 512, 0, &fingerprint);
   ASSERT_TRUE(s.ok()) << s.ToString();
   EXPECT_EQ(fingerprint, 55);
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesSkipsMissingPages) {
+  auto metadata = makeMetadata(1, 1, 4);
+  auto page_key = makePageKey(metadata, 0, 1);
+  writePage(page_key,
+            std::string{static_cast<char>(10), static_cast<char>(11), static_cast<char>(12), static_cast<char>(13)});
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 12, 0, 3}}, &data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_EQ(data.size(), redis::kCuckooFilterDumpPayloadHeaderSize + redis::kCuckooFilterDumpPageHeaderSize + 4U);
+  EXPECT_EQ(DecodeFixed16(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize), 0U);
+  EXPECT_EQ(DecodeFixed32(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize + sizeof(uint16_t)), 1U);
+  EXPECT_EQ(data.substr(redis::kCuckooFilterDumpPayloadHeaderSize + redis::kCuckooFilterDumpPageHeaderSize, 4),
+            std::string({10, 11, 12, 13}));
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesReadsExistingPages) {
+  auto metadata = makeMetadata(1, 1, 4);
+  writePage(makePageKey(metadata, 0, 0), std::string({1, 2, 3, 4}));
+  writePage(makePageKey(metadata, 0, 1), std::string({5, 6, 7, 8}));
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 8, 0, 2}}, &data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_EQ(data.size(), redis::kCuckooFilterDumpPayloadHeaderSize + 2 * (redis::kCuckooFilterDumpPageHeaderSize + 4U));
+  EXPECT_EQ(DecodeFixed16(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize), 0U);
+  EXPECT_EQ(DecodeFixed32(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize + sizeof(uint16_t)), 0U);
+  const size_t second_page_offset =
+      redis::kCuckooFilterDumpPayloadHeaderSize + redis::kCuckooFilterDumpPageHeaderSize + 4;
+  EXPECT_EQ(DecodeFixed16(data.data() + second_page_offset), 0U);
+  EXPECT_EQ(DecodeFixed32(data.data() + second_page_offset + sizeof(uint16_t)), 1U);
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesReadsAcrossSubFilters) {
+  auto metadata = makeMetadata(1, 1, 4);
+  writePage(makePageKey(metadata, 0, 0), std::string({1, 2, 3, 4}));
+  writePage(makePageKey(metadata, 1, 0), std::string({5, 6, 7, 8}));
+
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 8, 0, 2}, {1, 8, 0, 2}}, &data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+
+  ASSERT_EQ(data.size(), redis::kCuckooFilterDumpPayloadHeaderSize + 2 * (redis::kCuckooFilterDumpPageHeaderSize + 4U));
+  EXPECT_EQ(DecodeFixed16(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize), 0U);
+  EXPECT_EQ(DecodeFixed32(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize + sizeof(uint16_t)), 0U);
+  const size_t second_page_offset =
+      redis::kCuckooFilterDumpPayloadHeaderSize + redis::kCuckooFilterDumpPageHeaderSize + 4;
+  EXPECT_EQ(DecodeFixed16(data.data() + second_page_offset), 1U);
+  EXPECT_EQ(DecodeFixed32(data.data() + second_page_offset + sizeof(uint16_t)), 0U);
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesRejectsCorruptedPageSize) {
+  auto metadata = makeMetadata(1, 1, 4);
+  writePage(makePageKey(metadata, 0, 0), std::string({1, 2, 3}));
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 4, 0, 1}}, &data);
+  EXPECT_TRUE(s.IsCorruption()) << s.ToString();
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesRejectsInvalidRange) {
+  auto metadata = makeMetadata(2, 1, 4);
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 2, 3, 2}}, &data);
+  EXPECT_TRUE(s.IsInvalidArgument()) << s.ToString();
+}
+
+TEST_F(RedisCuckooPageCacheTest, ScanPageBytesBatchesLargePageRanges) {
+  auto metadata = makeMetadata(1, 1, 1);
+  redis::CuckooPageCache pages(storage_.get(), *ctx_, ns_key_, storage_->IsSlotIdEncoded(), metadata.version,
+                               metadata.bucket_size, metadata.page_size);
+
+  std::string data;
+  auto s = pages.ScanPageBytes({{0, 8193, 0, 8193}}, &data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_EQ(data.size(), redis::kCuckooFilterDumpPayloadHeaderSize);
 }
 
 TEST_F(RedisCuckooPageCacheTest, NonDefaultPageSizeControlsBucketMapping) {

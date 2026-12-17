@@ -32,6 +32,14 @@ Status CuckooFilterCommandStatus(const rocksdb::Status &status) {
   if (status.IsInvalidArgument() && status.ToString().find(kErrMsgWrongType) != std::string::npos) {
     return {Status::RedisWrongType, "Operation against a key holding the wrong kind of value"};
   }
+  if (status.IsNotFound()) {
+    return {Status::RedisExecErr, "Not found"};
+  }
+  if (status.IsAborted() || status.IsInvalidArgument()) {
+    // Report only the message, without RocksDB's "Operation aborted: " / "Invalid argument: " prefix.
+    const char *msg = status.getState();
+    return {Status::RedisExecErr, msg ? msg : status.ToString()};
+  }
   return {Status::RedisExecErr, status.ToString()};
 }
 
@@ -348,9 +356,6 @@ class CommandCFInfo : public Commander {
     redis::CuckooFilterInfo info;
     auto s = cuckoo_db.Info(ctx, args_[1], &info);
 
-    if (s.IsNotFound()) {
-      return {Status::RedisExecErr, "Not found"};
-    }
     if (!s.ok()) {
       return CuckooFilterCommandStatus(s);
     }

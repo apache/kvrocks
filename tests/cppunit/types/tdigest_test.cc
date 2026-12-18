@@ -157,6 +157,31 @@ TEST_F(RedisTDigestTest, Create) {
   ASSERT_EQ(metadata.compression, 100) << metadata.compression;
 }
 
+TEST_F(RedisTDigestTest, SnapshotPreservesMinimumAndWeight) {
+  bool exists = false;
+  ASSERT_TRUE(tdigest_->Create(*ctx_, name_, {10}, &exists).ok());
+  std::vector<double> samples;
+  samples.reserve(250);
+  for (int i = 0; i < 250; ++i) samples.push_back(i);
+  ASSERT_TRUE(tdigest_->Add(*ctx_, name_, samples).ok());
+  ASSERT_TRUE(tdigest_->Add(*ctx_, name_, {0, 1}).ok());
+
+  redis::TDigestSnapshot snapshot;
+  ASSERT_TRUE(tdigest_->GetSnapshotForDump(*ctx_, name_, &snapshot).ok());
+  const auto &centroids = snapshot.data.centroids;
+  ASSERT_FALSE(centroids.empty());
+  EXPECT_DOUBLE_EQ(centroids.front().weight, 1);
+  EXPECT_DOUBLE_EQ(centroids.front().mean, 0);
+  double weight = 0;
+  double sum = 0;
+  for (const auto &c : centroids) {
+    weight += c.weight;
+    sum += c.mean * c.weight;
+  }
+  EXPECT_DOUBLE_EQ(weight, 252);
+  EXPECT_DOUBLE_EQ(sum, 249 * 250 / 2 + 1);
+}
+
 TEST_F(RedisTDigestTest, Quantile) {
   std::string test_digest_name = "test_digest_quantile" + std::to_string(util::GetTimeStampMS());
 

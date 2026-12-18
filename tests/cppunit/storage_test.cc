@@ -646,7 +646,7 @@ TEST(Storage, RestoreFromCheckpointFsyncsDirectories) {
   int rename_idx =
       FindEventIndex(sync_env.Events(), "rename:" + replica_cfg.sync_checkpoint_dir + "->" + replica_cfg.db_dir);
   ASSERT_GE(rename_idx, 0);
-  size_t after_rename = static_cast<size_t>(rename_idx + 1);
+  auto after_rename = static_cast<size_t>(rename_idx + 1);
   int db_dir_fsync_idx = FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir, after_rename);
   int db_parent_dir_fsync_idx =
       FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + test_dir + "/replica", after_rename);
@@ -775,7 +775,7 @@ TEST(Storage, RestoreFromCheckpointRollsBackAndFsyncsOnDirFsyncFailure) {
   int rollback_rename_idx =
       FindEventIndex(sync_env.Events(), "rename:" + replica_cfg.db_dir + ".tmp->" + replica_cfg.db_dir);
   ASSERT_GE(rollback_rename_idx, 0);
-  size_t after_rollback_rename = static_cast<size_t>(rollback_rename_idx + 1);
+  auto after_rollback_rename = static_cast<size_t>(rollback_rename_idx + 1);
   int rollback_db_fsync_idx =
       FindEventIndexAfter(sync_env.Events(), "dir_fsync:" + replica_cfg.db_dir, after_rollback_rename);
   int rollback_parent_fsync_idx =

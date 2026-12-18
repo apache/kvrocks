@@ -51,7 +51,7 @@ class Kvrocks2RedisParserTest : public TestFixture, public ::testing::TestWithPa
  protected:
   void SetUp() override { config_.slot_id_encoded = std::get<0>(GetParam()); }
 
-  std::string jsonStorageValue(JsonStorageFormat format, const std::string &payload, uint64_t expire) {
+  static std::string jsonStorageValue(JsonStorageFormat format, const std::string &payload, uint64_t expire) {
     JsonMetadata metadata;
     metadata.flags = kRedisJson | (std::get<1>(GetParam()) ? METADATA_64BIT_ENCODING_MASK : 0);
     metadata.format = format;

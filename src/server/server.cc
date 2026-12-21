@@ -41,6 +41,7 @@
 
 #include "commands/command_parser.h"
 #include "commands/commander.h"
+#include "common/keyspace_events.h"
 #include "common/string_util.h"
 #include "config/config.h"
 #include "fmt/format.h"
@@ -476,6 +477,17 @@ int Server::PublishMessage(const std::string &channel, const std::string &msg) {
   }
 
   return cnt;
+}
+
+void Server::NotifyKeyspaceEvent(const KeyspaceEvent &event) {
+  const std::string scope = FormatKeyspaceNotificationScope(event.ns, GetConfig()->redis_databases);
+  // Publish keyspace before keyevent for each key.
+  if (event.channel_flags & kNotifyKeyspace) {
+    PublishMessage("__keyspace@" + scope + "__:" + event.key, event.event);
+  }
+  if (event.channel_flags & kNotifyKeyevent) {
+    PublishMessage("__keyevent@" + scope + "__:" + event.event, event.key);
+  }
 }
 
 void Server::SubscribeChannel(const std::string &channel, redis::Connection *conn) {
@@ -956,21 +968,9 @@ void Server::cron() {
 
     // No replica uses this checkpoint, we can remove it.
     if (counter != 0 && counter % 100 == 0) {
-      int64_t create_time_secs = storage->GetCheckpointCreateTimeSecs();
-      int64_t access_time_secs = storage->GetCheckpointAccessTimeSecs();
-
-      if (storage->ExistCheckpoint()) {
-        // TODO(shooterit): support to config the alive time of checkpoint
-        int64_t now_secs = util::GetTimeStamp<std::chrono::seconds>();
-        if ((GetFetchFileThreadNum() == 0 && now_secs - access_time_secs > 30) ||
-            (now_secs - create_time_secs > 24 * 60 * 60)) {
-          auto s = rocksdb::DestroyDB(config_->checkpoint_dir, rocksdb::Options());
-          if (!s.ok()) {
-            WARN("[server] Fail to clean checkpoint, error: {}", s.ToString());
-          } else {
-            INFO("[server] Clean checkpoint successfully");
-          }
-        }
+      auto s = storage->TryPurgeCheckpoint(GetFetchFileThreadNum());
+      if (!s.IsOK()) {
+        WARN("[server] Fail to clean checkpoint, error: {}", s.Msg());
       }
     }
     // check if DB need to be resumed every minute
@@ -1281,9 +1281,8 @@ Server::InfoEntries Server::GetMemoryInfo() {
 
 Server::InfoEntries Server::GetReplicationInfo() {
   InfoEntries entries;
-  if (is_loading_) return entries;
-
   entries.emplace_back("role", (IsSlave() ? "slave" : "master"));
+
   if (IsSlave()) {
     int64_t now_secs = util::GetTimeStamp<std::chrono::seconds>();
     entries.emplace_back("master_host", master_host_);
@@ -1292,10 +1291,14 @@ Server::InfoEntries Server::GetReplicationInfo() {
     entries.emplace_back("master_link_status", (state == kReplConnected ? "up" : "down"));
     entries.emplace_back("master_sync_unrecoverable_error", (state == kReplError ? "yes" : "no"));
     entries.emplace_back("master_sync_in_progress", (state == kReplFetchMeta || state == kReplFetchSST));
+    if (is_loading_) return entries;
+
     entries.emplace_back("master_last_io_seconds_ago", now_secs - replication_thread_->LastIOTimeSecs());
     entries.emplace_back("slave_repl_offset", storage->LatestSeqNumber());
     entries.emplace_back("slave_priority", config_->slave_priority);
   }
+
+  if (is_loading_) return entries;
 
   int idx = 0;
 
@@ -1335,7 +1338,11 @@ std::string Server::GetRoleInfo() {
     } else {
       roles.emplace_back("connecting");
     }
-    roles.emplace_back(std::to_string(storage->LatestSeqNumber()));
+    std::string latest_seq_str = "0";
+    if (!is_loading_) {
+      latest_seq_str = std::to_string(storage->LatestSeqNumber());
+    }
+    roles.emplace_back(latest_seq_str);
     return redis::ArrayOfBulkStrings(roles);
   } else {
     std::vector<std::string> list;
@@ -1406,6 +1413,8 @@ Server::InfoEntries Server::GetStatsInfo() {
   entries.emplace_back("sync_full", stats.fullsync_count.load());
   entries.emplace_back("sync_partial_ok", stats.psync_ok_count.load());
   entries.emplace_back("sync_partial_err", stats.psync_err_count.load());
+  entries.emplace_back("client_output_buffer_limit_disconnections",
+                       stats.client_output_buffer_limit_disconnections.load());
 
   auto db_stats = storage->GetDBStats();
   entries.emplace_back("keyspace_hits", db_stats->keyspace_hits.load());
@@ -1537,7 +1546,7 @@ Server::InfoEntries Server::GetKeyspaceInfo(const std::string &ns) {
 // DB is closed and the pointer is invalid. Server may crash if we access DB during loading.
 // If you add new fields which access DB into INFO command output, make sure
 // this section can't be shown when loading(i.e. !is_loading_).
-std::string Server::GetInfo(const std::string &ns, const std::vector<std::string> &sections) {
+std::string Server::GetInfo(const std::string &ns, const std::vector<std::string> &sections, InfoFormat format) {
   std::vector<std::pair<std::string, std::function<InfoEntries(Server *)>>> info_funcs = {
       {"Server", &Server::GetServerInfo},   {"Clients", &Server::GetClientsInfo},
       {"Memory", &Server::GetMemoryInfo},   {"Persistence", &Server::GetPersistenceInfo},
@@ -1548,25 +1557,38 @@ std::string Server::GetInfo(const std::string &ns, const std::vector<std::string
   };
 
   std::string info_str;
+  jsoncons::json json_obj;
 
   bool all = sections.empty() || util::FindICase(sections.begin(), sections.end(), "all") != sections.end();
 
   bool first = true;
   for (const auto &[sec, fn] : info_funcs) {
     if (all || util::FindICase(sections.begin(), sections.end(), sec) != sections.end()) {
-      if (first)
-        first = false;
-      else
-        info_str.append("\r\n");
+      auto entries = fn(this);
+      if (format == InfoFormat::Json) {
+        jsoncons::json sec_obj;
+        for (const auto &entry : entries) {
+          std::visit([&](const auto &v) { sec_obj[entry.name] = v; }, entry.val);
+        }
+        json_obj[sec] = std::move(sec_obj);
+      } else {
+        if (first)
+          first = false;
+        else
+          info_str.append("\r\n");
 
-      info_str.append("# " + sec + "\r\n");
+        info_str.append("# " + sec + "\r\n");
 
-      for (const auto &entry : fn(this)) {
-        info_str.append(fmt::format("{}:{}\r\n", entry.name, entry.val));
+        for (const auto &entry : entries) {
+          info_str.append(fmt::format("{}:{}\r\n", entry.name, entry.ValueToString()));
+        }
       }
     }
   }
 
+  if (format == InfoFormat::Json) {
+    return json_obj.to_string();
+  }
   return info_str;
 }
 
@@ -1805,16 +1827,19 @@ void Server::SlowlogPushEntryIfNeeded(const std::vector<std::string> *args, uint
   slow_log_.PushEntry(std::move(entry));
 }
 
-std::string Server::GetClientsStr() {
+std::string Server::GetClientsStr(const redis::Connection *conn) {
   std::string clients;
   for (const auto &t : worker_threads_) {
-    clients.append(t->GetWorker()->GetClientsStr());
+    clients.append(t->GetWorker()->GetClientsStr(conn));
   }
 
-  std::shared_lock<std::shared_mutex> guard(slave_threads_mu_);
-
-  for (const auto &st : slave_threads_) {
-    clients.append(st->GetConn()->ToString());
+  // Slave (replication) connections live outside any tenant namespace, so
+  // only admin (default-namespace) callers may enumerate them.
+  if (conn->IsAdmin()) {
+    std::shared_lock<std::shared_mutex> guard(slave_threads_mu_);
+    for (const auto &st : slave_threads_) {
+      clients.append(st->GetConn()->ToString());
+    }
   }
 
   return clients;
@@ -1824,12 +1849,18 @@ void Server::KillClient(int64_t *killed, const std::string &addr, uint64_t id, u
                         redis::Connection *conn) {
   *killed = 0;
 
-  // Normal clients and pubsub clients
+  // Normal clients and pubsub clients (per-worker filtering applies the
+  // namespace check for non-admin callers).
   for (const auto &t : worker_threads_) {
     int64_t killed_in_worker = 0;
     t->GetWorker()->KillClient(conn, id, addr, type, skipme, &killed_in_worker);
     *killed += killed_in_worker;
   }
+
+  // Replication links (master / slave) are not tenant-owned; only admin
+  // callers may terminate them, otherwise a non-admin tenant could
+  // disrupt replication.
+  if (!conn->IsAdmin()) return;
 
   // Slave clients
   {
@@ -2119,6 +2150,8 @@ void Server::cleanupExitedWorkerThreads(bool force) {
 std::string ServerLogData::Encode() const {
   if (type_ == kReplIdLog) {
     return std::string(1, kReplIdTag) + " " + content_;
+  } else if (type_ == kPublishLog) {
+    return std::string(1, kPublishTag) + " " + content_;
   }
   return content_;
 }
@@ -2129,13 +2162,16 @@ Status ServerLogData::Decode(const rocksdb::Slice &blob) {
   }
 
   const char *header = blob.data();
-  // Only support `kReplIdTag` now
   if (*header == kReplIdTag && blob.size() == 2 + kReplIdLength) {
     type_ = kReplIdLog;
-    content_ = std::string(blob.data() + 2, blob.size() - 2);
-    return Status::OK();
+  } else if (*header == kPublishTag && blob.size() > 2) {
+    type_ = kPublishLog;
+  } else {
+    return {Status::NotOK};
   }
-  return {Status::NotOK};
+
+  content_ = std::string(blob.data() + 2, blob.size() - 2);
+  return Status::OK();
 }
 
 void Server::updateWatchedKeysFromRange(const std::vector<std::string> &args, const redis::CommandKeyRange &range) {
@@ -2267,7 +2303,7 @@ std::string Server::GetKeyNameFromCursor(const std::string &cursor, CursorType c
   }
 
   auto s = ParseInt<uint64_t>(cursor, 10);
-  // When Cursor 0 or not a Integer return empty string.
+  // When Cursor 0 or not an Integer return empty string.
   // Although the parameter 'cursor' is not expected to be 0, we still added a check for 0 to increase the robustness of
   // the code.
   if (!s.IsOK() || *s == 0) {

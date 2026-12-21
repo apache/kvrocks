@@ -117,9 +117,9 @@ struct HnswVectorFieldKnnScan : FieldScan {
 
 struct HnswVectorFieldRangeScan : FieldScan {
   kqir::NumericArray vector;
-  uint32_t range;
+  double range;
 
-  HnswVectorFieldRangeScan(std::unique_ptr<FieldRef> field, kqir::NumericArray vector, uint32_t range)
+  HnswVectorFieldRangeScan(std::unique_ptr<FieldRef> field, kqir::NumericArray vector, double range)
       : FieldScan(std::move(field)), vector(std::move(vector)), range(range) {}
 
   std::string_view Name() const override { return "HnswVectorFieldRangeScan"; };

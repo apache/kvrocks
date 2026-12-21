@@ -22,7 +22,9 @@
 
 #include <rocksdb/status.h>
 
+#include <algorithm>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,12 @@
 #include "time_util.h"
 
 namespace redis {
+
+// Trims removing at most this many entries use point deletes. Each range tombstone written to the
+// mutable memtable invalidates its cached tombstone fragments, which the next reader or trim then
+// rebuilds over every range tombstone in the memtable. One DeleteRange per small trim (e.g. every
+// XADD with MAXLEN) therefore costs far more than the few point deletes it replaces.
+constexpr uint64_t kTrimPointDeleteLimit = 128;
 
 const char *errSetEntryIdSmallerThanLastGenerated =
     "The ID specified in XSETID is smaller than the target stream top item";
@@ -582,6 +590,7 @@ rocksdb::Status Stream::AutoClaim(engine::Context &ctx, const Slice &stream_name
 
   auto iter = util::UniqueIterator(ctx, read_options, stream_cf_handle_);
   uint64_t total_claimed_count = 0;
+  std::map<std::string, uint64_t> deleted_consumer_count;
   for (iter->SeekToFirst(); iter->Valid() && count > 0 && attempts > 0; iter->Next()) {
     std::string tmp_group_name;
     StreamEntryID entry_id = groupAndEntryIdFromPelInternalKey(iter->key(), tmp_group_name);
@@ -605,6 +614,9 @@ rocksdb::Status Stream::AutoClaim(engine::Context &ctx, const Slice &stream_name
         deleted_entries.push_back(entry_id);
         s = batch->Delete(stream_cf_handle_, iter->key());
         if (!s.ok()) return s;
+        // The referenced entry was trimmed/XDEL'd; dropping this PEL record must
+        // decrement pending_number below, otherwise the counter drifts up and wraps.
+        deleted_consumer_count[penl_entry.consumer_name] += 1;
         --count;
         continue;
       }
@@ -636,14 +648,34 @@ rocksdb::Status Stream::AutoClaim(engine::Context &ctx, const Slice &stream_name
     }
   }
 
-  if (total_claimed_count > 0 && !pending_entries.empty()) {
+  // A claim keeps the group total (entry moves between consumers); a deleted dangling
+  // entry leaves the PEL, so decrement both its consumer and the group. Saturating.
+  const uint64_t deleted_count = deleted_entries.size();
+  // The current consumer never appears in claimed_consumer_entity_count (we only claim from other
+  // consumers), so keep its own deleted-entry decrement in a scalar and let the map hold only the
+  // other consumers, avoiding a find-and-erase on the map.
+  uint64_t current_consumer_decrement = 0;
+  std::map<std::string, uint64_t> consumer_pending_decrements = claimed_consumer_entity_count;
+  for (const auto &[consumer, cnt] : deleted_consumer_count) {
+    if (consumer == consumer_name) {
+      current_consumer_decrement += cnt;
+    } else {
+      consumer_pending_decrements[consumer] += cnt;
+    }
+  }
+
+  if (total_claimed_count > 0 || deleted_count > 0) {
     current_consumer_metadata.pending_number += total_claimed_count;
+    current_consumer_metadata.pending_number =
+        current_consumer_metadata.pending_number >= current_consumer_decrement
+            ? current_consumer_metadata.pending_number - current_consumer_decrement
+            : 0;
     current_consumer_metadata.last_attempted_interaction_ms = now_ms;
 
     s = batch->Put(stream_cf_handle_, consumer_key, encodeStreamConsumerMetadataValue(current_consumer_metadata));
     if (!s.ok()) return s;
 
-    for (const auto &[consumer, count] : claimed_consumer_entity_count) {
+    for (const auto &[consumer, dec] : consumer_pending_decrements) {
       std::string tmp_consumer_key = internalKeyFromConsumerName(ns_key, metadata, group_name, consumer);
       std::string tmp_consumer_value;
       s = storage_->Get(ctx, ctx.GetReadOptions(), stream_cf_handle_, tmp_consumer_key, &tmp_consumer_value);
@@ -651,8 +683,21 @@ rocksdb::Status Stream::AutoClaim(engine::Context &ctx, const Slice &stream_name
         return s;
       }
       StreamConsumerMetadata tmp_consumer_metadata = decodeStreamConsumerMetadataValue(tmp_consumer_value);
-      tmp_consumer_metadata.pending_number -= count;
+      tmp_consumer_metadata.pending_number =
+          tmp_consumer_metadata.pending_number >= dec ? tmp_consumer_metadata.pending_number - dec : 0;
       s = batch->Put(stream_cf_handle_, tmp_consumer_key, encodeStreamConsumerMetadataValue(tmp_consumer_metadata));
+      if (!s.ok()) return s;
+    }
+
+    if (deleted_count > 0) {
+      std::string group_key = internalKeyFromGroupName(ns_key, metadata, group_name);
+      std::string get_group_value;
+      s = storage_->Get(ctx, ctx.GetReadOptions(), stream_cf_handle_, group_key, &get_group_value);
+      if (!s.ok()) return s;
+      StreamConsumerGroupMetadata group_metadata = decodeStreamConsumerGroupMetadataValue(get_group_value);
+      group_metadata.pending_number =
+          group_metadata.pending_number >= deleted_count ? group_metadata.pending_number - deleted_count : 0;
+      s = batch->Put(stream_cf_handle_, group_key, encodeStreamConsumerGroupMetadataValue(group_metadata));
       if (!s.ok()) return s;
     }
   }
@@ -980,7 +1025,12 @@ rocksdb::Status Stream::DeleteEntries(engine::Context &ctx, const Slice &stream_
 
   auto iter = util::UniqueIterator(ctx, read_options, stream_cf_handle_);
 
+  std::set<StreamEntryID> seen_ids;
   for (const auto &id : ids) {
+    if (!seen_ids.insert(id).second) {
+      continue;
+    }
+
     std::string entry_key = internalKeyFromEntryID(ns_key, metadata, id);
     std::string value;
     s = storage_->Get(ctx, read_options, stream_cf_handle_, entry_key, &value);
@@ -1000,9 +1050,13 @@ rocksdb::Status Stream::DeleteEntries(engine::Context &ctx, const Slice &stream_
         break;
       }
 
+      // The snapshot iterator does not see this command's staged deletes.
       if (id == metadata.first_entry_id) {
         iter->Seek(entry_key);
         iter->Next();
+        while (iter->Valid() && seen_ids.count(entryIDFromInternalKey(iter->key())) > 0) {
+          iter->Next();
+        }
         if (iter->Valid()) {
           metadata.first_entry_id = entryIDFromInternalKey(iter->key());
           metadata.recorded_first_entry_id = metadata.first_entry_id;
@@ -1015,6 +1069,9 @@ rocksdb::Status Stream::DeleteEntries(engine::Context &ctx, const Slice &stream_
       if (id == metadata.last_entry_id) {
         iter->Seek(entry_key);
         iter->Prev();
+        while (iter->Valid() && seen_ids.count(entryIDFromInternalKey(iter->key())) > 0) {
+          iter->Prev();
+        }
         if (iter->Valid()) {
           metadata.last_entry_id = entryIDFromInternalKey(iter->key());
         } else {
@@ -1025,7 +1082,7 @@ rocksdb::Status Stream::DeleteEntries(engine::Context &ctx, const Slice &stream_
   }
 
   if (*deleted_cnt > 0) {
-    metadata.size -= *deleted_cnt;
+    metadata.size = *deleted_cnt > metadata.size ? 0 : metadata.size - *deleted_cnt;
 
     std::string bytes;
     metadata.Encode(&bytes);
@@ -1142,20 +1199,27 @@ rocksdb::Status Stream::range(engine::Context &ctx, const std::string &ns_key, c
     return rocksdb::Status::OK();
   }
 
-  std::string next_version_prefix_key =
-      InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
-  std::string prefix_key = InternalKey(ns_key, "", metadata.version, storage_->IsSlotIdEncoded()).Encode();
+  if (metadata.size == 0) {
+    return rocksdb::Status::OK();
+  }
+
+  // Trimmed and deleted entries leave tombstones below first_entry_id and above last_entry_id.
+  // Bounding the iterator to the live span keeps reads such as XRANGE - + from stepping over them.
+  std::string first_key = internalKeyFromEntryID(ns_key, metadata, metadata.first_entry_id);
+  std::string last_key = internalKeyFromEntryID(ns_key, metadata, metadata.last_entry_id);
+  std::string upper_key = last_key + '\0';
 
   rocksdb::ReadOptions read_options = ctx.DefaultScanOptions();
-  rocksdb::Slice upper_bound(next_version_prefix_key);
+  rocksdb::Slice upper_bound(upper_key);
   read_options.iterate_upper_bound = &upper_bound;
-  rocksdb::Slice lower_bound(prefix_key);
+  rocksdb::Slice lower_bound(first_key);
   read_options.iterate_lower_bound = &lower_bound;
 
+  const std::string &seek_key = options.reverse ? std::min(start_key, last_key) : std::max(start_key, first_key);
   auto iter = util::UniqueIterator(ctx, read_options, stream_cf_handle_);
-  iter->Seek(start_key);
-  if (options.reverse && (!iter->Valid() || iter->key().ToString() != start_key)) {
-    iter->SeekForPrev(start_key);
+  iter->Seek(seek_key);
+  if (options.reverse && (!iter->Valid() || iter->key() != seek_key)) {
+    iter->SeekForPrev(seek_key);
   }
 
   for (; iter->Valid() && (options.reverse ? iter->key().ToString() >= end_key : iter->key().ToString() <= end_key);
@@ -1633,6 +1697,7 @@ rocksdb::Status Stream::trim(engine::Context &ctx, const std::string &ns_key, co
   iter->Seek(start_key);
 
   std::string last_deleted;
+  std::vector<std::string> deleted_keys;
   while (iter->Valid() && metadata->size > 0) {
     if (options.strategy == StreamTrimStrategy::MaxLen && metadata->size <= options.max_len) {
       break;
@@ -1642,14 +1707,12 @@ rocksdb::Status Stream::trim(engine::Context &ctx, const std::string &ns_key, co
       break;
     }
 
-    auto s = batch->Delete(stream_cf_handle_, iter->key());
-    if (!s.ok()) {
-      return s;
-    }
-
     delete_cnt += 1;
     metadata->size -= 1;
     last_deleted = iter->key().ToString();
+    if (delete_cnt <= kTrimPointDeleteLimit) {
+      deleted_keys.push_back(last_deleted);
+    }
 
     iter->Next();
 
@@ -1659,6 +1722,21 @@ rocksdb::Status Stream::trim(engine::Context &ctx, const std::string &ns_key, co
     } else {
       metadata->first_entry_id.Clear();
       metadata->recorded_first_entry_id.Clear();
+    }
+  }
+
+  // Large trims remove the counted run with one range tombstone so the write batch stays O(1).
+  // The scan stopped on the first surviving entry, so its key is the exclusive upper bound; a full
+  // trim uses the version upper bound. Group/consumer/PEL subkeys sort above entries, so either
+  // bound keeps them outside the deleted range.
+  if (delete_cnt > kTrimPointDeleteLimit) {
+    std::string range_end = iter->Valid() ? iter->key().ToString() : next_version_prefix_key;
+    auto s = batch->DeleteRange(stream_cf_handle_, start_key, range_end);
+    if (!s.ok()) return s;
+  } else {
+    for (const auto &key : deleted_keys) {
+      auto s = batch->Delete(stream_cf_handle_, key);
+      if (!s.ok()) return s;
     }
   }
 
@@ -1751,11 +1829,40 @@ rocksdb::Status Stream::GetPendingEntries(engine::Context &ctx, StreamPendingOpt
     return s.IsNotFound() ? rocksdb::Status::OK() : s;
   }
 
-  std::string prefix_key = internalPelKeyFromGroupAndEntryId(ns_key, metadata, group_name, options.start_id);
-  std::string end_key = internalPelKeyFromGroupAndEntryId(ns_key, metadata, group_name, options.end_id);
+  StreamEntryID scan_start_id = options.start_id;
+  if (options.exclude_start) {
+    Status inc_st = IncrementStreamEntryID(&scan_start_id);
+    if (!inc_st.IsOK()) {
+      pending_infos.pending_number = 0;
+      pending_infos.first_entry_id = StreamEntryID::Maximum();
+      pending_infos.last_entry_id = StreamEntryID::Minimum();
+      return rocksdb::Status::OK();
+    }
+  }
+  std::string prefix_key = internalPelKeyFromGroupAndEntryId(ns_key, metadata, group_name, scan_start_id);
+  // XPENDING extended form follows XRANGE-style ranges (closed interval by default; '(' excludes an endpoint).
+  // RocksDB iterate_upper_bound is exclusive.
+  std::string end_key_exclusive;
+  if (options.end_id == StreamEntryID::Maximum()) {
+    // "+" means no upper ID limit; place the bound after all keys in this stream metadata version
+    // (same pattern as Stream::trim). A PEL-specific key cannot be "past" maximum ID.
+    end_key_exclusive = InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
+  } else if (options.exclude_end) {
+    // Exclusive end: iterator keys must be strictly before end_id.
+    end_key_exclusive = internalPelKeyFromGroupAndEntryId(ns_key, metadata, group_name, options.end_id);
+  } else {
+    StreamEntryID end_next = options.end_id;
+    Status inc_st = IncrementStreamEntryID(&end_next);
+    if (!inc_st.IsOK()) {
+      end_key_exclusive = InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
+    } else {
+      // Next ID after end_id in PEL key space — exclusive iterator upper bound (XRANGE closed end).
+      end_key_exclusive = internalPelKeyFromGroupAndEntryId(ns_key, metadata, group_name, end_next);
+    }
+  }
 
   rocksdb::ReadOptions read_options = ctx.DefaultScanOptions();
-  rocksdb::Slice upper_bound(end_key);
+  rocksdb::Slice upper_bound(end_key_exclusive);
   read_options.iterate_upper_bound = &upper_bound;
   rocksdb::Slice lower_bound(prefix_key);
   read_options.iterate_lower_bound = &lower_bound;

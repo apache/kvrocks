@@ -21,6 +21,8 @@
 #include "redis_db.h"
 
 #include <ctime>
+#include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #include "cluster/redis_slot.h"
@@ -186,6 +188,13 @@ rocksdb::Status Database::MDel(engine::Context &ctx, const std::vector<Slice> &k
   storage_->MultiGet(ctx, ctx.DefaultMultiGetOptions(), metadata_cf_handle_, slice_keys.size(), slice_keys.data(),
                      pin_values.data(), statuses.data());
 
+  const bool collect_del_events = ctx.IsKeyspaceEventEnabled(kNotifyGeneric);
+  std::vector<size_t> deleted_key_indexes;
+  if (collect_del_events) deleted_key_indexes.reserve(keys.size());
+
+  std::unordered_set<std::string_view> deleted_ns_keys;
+  const bool deduplicate_keys = keys.size() > 1;
+  if (deduplicate_keys) deleted_ns_keys.reserve(keys.size());
   for (size_t i = 0; i < slice_keys.size(); i++) {
     if (!statuses[i].ok() && !statuses[i].IsNotFound()) return statuses[i];
     if (statuses[i].IsNotFound()) continue;
@@ -196,15 +205,23 @@ rocksdb::Status Database::MDel(engine::Context &ctx, const std::vector<Slice> &k
     auto s = metadata.Decode(rocksdb::Slice(pin_values[i].data(), pin_values[i].size()));
     if (!s.ok()) continue;
     if (metadata.Expired()) continue;
+    if (deduplicate_keys && !deleted_ns_keys.emplace(ns_keys[i]).second) continue;
 
     s = batch->Delete(metadata_cf_handle_, ns_keys[i]);
     if (!s.ok()) return s;
     *deleted_cnt += 1;
+    if (collect_del_events) deleted_key_indexes.emplace_back(i);
   }
 
   if (*deleted_cnt == 0) return rocksdb::Status::OK();
 
-  return storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
+  s = storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
+  if (!s.ok()) return s;
+
+  for (const auto index : deleted_key_indexes) {
+    ctx.AddKeyspaceEventIfEnabled(kNotifyGeneric, "del", namespace_, keys[index].ToStringView());
+  }
+  return rocksdb::Status::OK();
 }
 
 rocksdb::Status Database::Exists(engine::Context &ctx, const std::vector<Slice> &keys, uint32_t *ret) {
@@ -227,6 +244,14 @@ rocksdb::Status Database::TTL(engine::Context &ctx, const Slice &user_key, int64
   Metadata metadata(kRedisNone, false);
   s = metadata.Decode(value);
   if (!s.ok()) return s;
+  // Report -2 when the metadata is expired, so that TTL stays consistent with
+  // EXISTS and TYPE which also rely on Metadata::Expired(). This also covers
+  // containers whose metadata is kept but treated as expired once empty (e.g. a
+  // hash whose last field was deleted, leaving size == 0 but expire == 0).
+  if (metadata.Expired()) {
+    *ttl = -2;
+    return rocksdb::Status::OK();
+  }
   *ttl = metadata.TTL();
 
   return rocksdb::Status::OK();
@@ -349,7 +374,8 @@ rocksdb::Status Database::Scan(engine::Context &ctx, const std::string &cursor, 
       iter->Seek(ns_prefix);
     } else {
       iter->Seek(ns_cursor);
-      if (iter->Valid()) {
+      // Only skip the cursor key if it still exists; if deleted, Seek already points to the next key.
+      if (iter->Valid() && iter->key() == ns_cursor) {
         iter->Next();
       }
     }
@@ -361,7 +387,9 @@ rocksdb::Status Database::Scan(engine::Context &ctx, const std::string &cursor, 
 
   uint16_t slot_id = slot_start;
   while (true) {
-    for (; iter->Valid() && cnt < limit; iter->Next()) {
+    // An empty key can't be used as a cursor, since an empty cursor means scanning from the beginning.
+    // So a page doesn't end with an empty key, and may return limit + 1 keys.
+    for (; iter->Valid() && (cnt < limit || user_key.empty()); iter->Next()) {
       if (!ns_prefix.empty() && !iter->key().starts_with(ns_prefix)) {
         break;
       }
@@ -558,12 +586,68 @@ rocksdb::Status Database::KeyExist(engine::Context &ctx, const std::string &key)
 rocksdb::Status SubKeyScanner::Scan(engine::Context &ctx, RedisType type, const Slice &user_key,
                                     const std::string &cursor, uint64_t limit, const std::string &subkey_prefix,
                                     std::vector<std::string> *keys, std::vector<std::string> *values) {
-  return scanSubkeys<Metadata>(ctx, type, user_key, cursor, limit, subkey_prefix, keys, values);
+  uint64_t cnt = 0;
+  std::string ns_key = AppendNamespacePrefix(user_key);
+  Metadata metadata(type, false);
+  rocksdb::Status s = GetMetadata(ctx, {type}, ns_key, &metadata);
+  if (!s.ok()) return s;
+
+  auto iter = util::UniqueIterator(ctx, ctx.DefaultScanOptions());
+  std::string match_prefix_key =
+      InternalKey(ns_key, subkey_prefix, metadata.version, storage_->IsSlotIdEncoded()).Encode();
+
+  std::string start_key;
+  if (!cursor.empty()) {
+    start_key = InternalKey(ns_key, cursor, metadata.version, storage_->IsSlotIdEncoded()).Encode();
+  } else {
+    start_key = match_prefix_key;
+  }
+  for (iter->Seek(start_key); iter->Valid(); iter->Next()) {
+    if (!cursor.empty() && iter->key() == start_key) {
+      // if cursor is not empty, then we need to skip start_key
+      // because we already return that key in the last scan
+      continue;
+    }
+    if (!iter->key().starts_with(match_prefix_key)) {
+      break;
+    }
+    InternalKey ikey(iter->key(), storage_->IsSlotIdEncoded());
+    keys->emplace_back(ikey.GetSubKey().ToString());
+    if (values != nullptr) {
+      values->emplace_back(iter->value().ToString());
+    }
+    cnt++;
+    // A page doesn't end with an empty subkey, and may return limit + 1 subkeys, see Database::Scan.
+    if (limit > 0 && cnt >= limit && !keys->back().empty()) {
+      break;
+    }
+  }
+  return iter->status();
+}
+
+WriteBatchLogData::WriteBatchLogData(HashSubkeyEncodingMode mode) : type_(kRedisHash) {
+  // Keep legacy logs unchanged. A subkey-only update must describe its own encoding.
+  if (mode != HashSubkeyEncodingMode::kLegacy) {
+    args_ = {std::to_string(kRedisCmdHSet), std::to_string(static_cast<uint8_t>(mode))};
+  }
 }
 
 RedisType WriteBatchLogData::GetRedisType() const { return type_; }
 
 std::vector<std::string> *WriteBatchLogData::GetArguments() { return &args_; }
+
+StatusOr<HashSubkeyEncodingMode> WriteBatchLogData::GetHashSubkeyEncodingMode() const {
+  if (type_ != kRedisHash) return {Status::NotOK, "not a hash log"};
+  if (args_.empty()) return HashSubkeyEncodingMode::kLegacy;
+  if (args_.size() != 2 || args_[0] != std::to_string(kRedisCmdHSet)) {
+    return {Status::NotOK, "invalid hash encoding log"};
+  }
+  auto mode = ParseInt<uint8_t>(args_[1], 10);
+  if (!mode || *mode > static_cast<uint8_t>(HashSubkeyEncodingMode::kFieldExpiration)) {
+    return {Status::NotOK, "invalid hash subkey encoding mode in log"};
+  }
+  return static_cast<HashSubkeyEncodingMode>(*mode);
+}
 
 std::string WriteBatchLogData::Encode() const {
   std::string ret = std::to_string(type_);
@@ -643,15 +727,41 @@ rocksdb::Status Database::Copy(engine::Context &ctx, const std::string &key, con
 
   if (key == new_key) return rocksdb::Status::OK();
 
+  engine::DBIterator iter(ctx, ctx.GetReadOptions());
+  iter.Seek(key);
+
+  // Give new_key a fresh version instead of reusing the source's. DEL only removes metadata, so new_key may
+  // still own orphaned subkeys carrying the source's version (e.g. from an earlier COPY/RENAME), and reusing
+  // that version would make them visible again; compaction could never drop them since the version matches.
+  std::string new_metadata_bytes = iter.Value().ToString();
+  uint64_t new_version = 0;
+
+  Slice rest = iter.Value();
+  Metadata base_metadata(kRedisNone, false);  // empty object, don't generate a version
+  s = base_metadata.Decode(&rest);
+  if (!s.ok()) return s;
+
+  if (!base_metadata.IsSingleKVType()) {
+    new_version = Metadata(base_metadata.Type()).version;
+    base_metadata.version = new_version;
+    // Re-encode the common fields and keep the type-specific tail (e.g. list head/tail) unchanged.
+    new_metadata_bytes.clear();
+    base_metadata.Encode(&new_metadata_bytes);
+    new_metadata_bytes.append(rest.data(), rest.size());
+  }
+
   auto batch = storage_->GetWriteBatchBase();
   WriteBatchLogData log_data(type);
+  if (type == kRedisHash) {
+    HashMetadata metadata(false);
+    s = metadata.Decode(iter.Value());
+    if (!s.ok()) return s;
+    log_data = WriteBatchLogData(metadata.mode);
+  }
   s = batch->PutLogData(log_data.Encode());
   if (!s.ok()) {
     return s;
   }
-
-  engine::DBIterator iter(ctx, ctx.GetReadOptions());
-  iter.Seek(key);
 
   if (delete_old) {
     s = batch->Delete(metadata_cf_handle_, key);
@@ -660,7 +770,7 @@ rocksdb::Status Database::Copy(engine::Context &ctx, const std::string &key, con
     }
   }
   // copy metadata
-  s = batch->Put(metadata_cf_handle_, new_key, iter.Value());
+  s = batch->Put(metadata_cf_handle_, new_key, new_metadata_bytes);
   if (!s.ok()) {
     return s;
   }
@@ -673,7 +783,7 @@ rocksdb::Status Database::Copy(engine::Context &ctx, const std::string &key, con
     for (subkey_iter->Seek(); subkey_iter->Valid(); subkey_iter->Next()) {
       InternalKey from_ikey(subkey_iter->Key(), storage_->IsSlotIdEncoded());
       std::string to_ikey =
-          InternalKey(new_key, from_ikey.GetSubKey(), from_ikey.GetVersion(), storage_->IsSlotIdEncoded()).Encode();
+          InternalKey(new_key, from_ikey.GetSubKey(), new_version, storage_->IsSlotIdEncoded()).Encode();
       // copy sub key
       auto s = batch->Put(subkey_iter->ColumnFamilyHandle(), to_ikey, subkey_iter->Value());
       if (!s.ok()) {
@@ -686,8 +796,7 @@ rocksdb::Status Database::Copy(engine::Context &ctx, const std::string &key, con
         std::string score_bytes = subkey_iter->Value().ToString();
         score_bytes.append(from_ikey.GetSubKey().ToString());
         // copy score key
-        std::string score_key =
-            InternalKey(new_key, score_bytes, from_ikey.GetVersion(), storage_->IsSlotIdEncoded()).Encode();
+        std::string score_key = InternalKey(new_key, score_bytes, new_version, storage_->IsSlotIdEncoded()).Encode();
         auto s = batch->Put(zset_score_cf, score_key, Slice());
         if (!s.ok()) {
           return s;

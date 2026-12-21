@@ -20,8 +20,8 @@ include_guard()
 include(cmake/utils.cmake)
 
 FetchContent_DeclareGitHubWithMirror(jsoncons
-  danielaparker/jsoncons v1.6.0
-  MD5=1338c49e9074ed3417fed63b4cc22ec3
+  danielaparker/jsoncons v1.10.0
+  MD5=18f70fe6cc70b0ec139a1d47cf9134fa
 )
 
 FetchContent_MakeAvailableWithArgs(jsoncons

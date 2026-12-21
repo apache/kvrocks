@@ -853,21 +853,48 @@ class CommandXPending : public Commander {
     }
 
     if (parser.Good()) {
-      std::string start_id, end_id;
-      start_id = GET_OR_RET(parser.TakeStr());
-      end_id = GET_OR_RET(parser.TakeStr());
-      if (start_id != "-") {
-        auto s = ParseStreamEntryID(start_id, &options_.start_id);
+      const std::string start_str = GET_OR_RET(parser.TakeStr());
+      const std::string end_str = GET_OR_RET(parser.TakeStr());
+
+      // Extended XPENDING uses the same ID range rules as XRANGE (see Redis documentation).
+      if (start_str == "-") {
+        options_.start_id = StreamEntryID::Minimum();
+        options_.exclude_start = false;
+      } else if (!start_str.empty() && start_str[0] == '(') {
+        options_.exclude_start = true;
+        auto s = ParseRangeStart(start_str.substr(1), &options_.start_id);
         if (!s.IsOK()) {
           return s;
         }
+      } else if (start_str == "+") {
+        options_.start_id = StreamEntryID::Maximum();
+        options_.exclude_start = false;
+      } else {
+        auto s = ParseRangeStart(start_str, &options_.start_id);
+        if (!s.IsOK()) {
+          return s;
+        }
+        options_.exclude_start = false;
       }
 
-      if (end_id != "+") {
-        auto s = ParseStreamEntryID(start_id, &options_.end_id);
+      if (end_str == "+") {
+        options_.end_id = StreamEntryID::Maximum();
+        options_.exclude_end = false;
+      } else if (!end_str.empty() && end_str[0] == '(') {
+        options_.exclude_end = true;
+        auto s = ParseRangeEnd(end_str.substr(1), &options_.end_id);
         if (!s.IsOK()) {
           return s;
         }
+      } else if (end_str == "-") {
+        options_.end_id = StreamEntryID::Minimum();
+        options_.exclude_end = false;
+      } else {
+        auto s = ParseRangeEnd(end_str, &options_.end_id);
+        if (!s.IsOK()) {
+          return s;
+        }
+        options_.exclude_end = false;
       }
 
       options_.count = GET_OR_RET(parser.TakeInt<uint64_t>());
@@ -1313,6 +1340,18 @@ class CommandXRead : public Commander,
   }
 
   void OnWrite(bufferevent *bev) {
+    // The connection might be scheduled to close while it's blocked, e.g. it
+    // exceeded the output buffer limit or was killed by the CLIENT KILL command.
+    // The manually triggered write callback lands here instead of
+    // Connection::OnWrite since the blocking command replaced the bufferevent
+    // callbacks, so the close must be handled here as well.
+    if (conn_->IsFlagEnabled(Connection::kCloseAsync) || conn_->IsFlagEnabled(Connection::kCloseAfterReply)) {
+      if (timer_) timer_.reset();
+      unblockAll();
+      conn_->Close();
+      return;
+    }
+
     if (timer_ != nullptr) {
       timer_.reset();
     }
@@ -1320,6 +1359,14 @@ class CommandXRead : public Commander,
     unblockAll();
     conn_->SetCB(bev);
     bufferevent_enable(bev, EV_READ);
+
+    // The read below runs from the wake-up callback, outside ExecuteCommands, so it
+    // must not overlap an exclusive command: while EXEC runs, the storage is in
+    // transaction mode and this read would walk (and, for XREADGROUP, write into)
+    // the shared transaction write batch from another worker thread. This mirrors
+    // BlockingCommander::OnWrite. For more context, please refer to:
+    // https://github.com/apache/kvrocks/issues/2900
+    auto concurrency = srv_->WorkConcurrencyGuard();
 
     redis::Stream stream_db(srv_->storage, conn_->GetNamespace());
 
@@ -1616,6 +1663,18 @@ class CommandXReadGroup : public Commander,
   }
 
   void OnWrite(bufferevent *bev) {
+    // The connection might be scheduled to close while it's blocked, e.g. it
+    // exceeded the output buffer limit or was killed by the CLIENT KILL command.
+    // The manually triggered write callback lands here instead of
+    // Connection::OnWrite since the blocking command replaced the bufferevent
+    // callbacks, so the close must be handled here as well.
+    if (conn_->IsFlagEnabled(Connection::kCloseAsync) || conn_->IsFlagEnabled(Connection::kCloseAfterReply)) {
+      if (timer_) timer_.reset();
+      unblockAll();
+      conn_->Close();
+      return;
+    }
+
     if (timer_ != nullptr) {
       timer_.reset();
     }
@@ -1623,6 +1682,14 @@ class CommandXReadGroup : public Commander,
     unblockAll();
     conn_->SetCB(bev);
     bufferevent_enable(bev, EV_READ);
+
+    // The read below runs from the wake-up callback, outside ExecuteCommands, so it
+    // must not overlap an exclusive command: while EXEC runs, the storage is in
+    // transaction mode and this read would walk (and, for XREADGROUP, write into)
+    // the shared transaction write batch from another worker thread. This mirrors
+    // BlockingCommander::OnWrite. For more context, please refer to:
+    // https://github.com/apache/kvrocks/issues/2900
+    auto concurrency = srv_->WorkConcurrencyGuard();
 
     redis::Stream stream_db(srv_->storage, conn_->GetNamespace());
 

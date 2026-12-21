@@ -183,6 +183,10 @@ func testJSON(t *testing.T, configs util.KvrocksServerConfigs) {
 		result2 = append(result2, int64(5), int64(7), interface{}(nil))
 		require.NoError(t, rdb.Do(ctx, "JSON.SET", "a", "$", `{"a":"foo", "nested": {"a": "hello"}, "nested2": {"a": 31}}`).Err())
 		require.Equal(t, rdb.Do(ctx, "JSON.STRAPPEND", "a", "$..a", "\"be\"").Val(), result2)
+
+		require.Error(t, rdb.Do(ctx, "JSON.STRAPPEND", "a", "$.a", "be").Err())
+		require.Error(t, rdb.Do(ctx, "JSON.STRAPPEND", "a", "$.a", "").Err())
+		require.Equal(t, rdb.Do(ctx, "JSON.GET", "a", "$.a").Val(), `["foobe"]`)
 	})
 
 	t.Run("JSON.STRLEN basics", func(t *testing.T) {
@@ -217,6 +221,23 @@ func testJSON(t *testing.T, configs util.KvrocksServerConfigs) {
 		EqualJSON(t, `{"f1":{"a":1},"f2":{"a":2}}`, rdb.Do(ctx, "JSON.GET", "key").Val())
 		require.NoError(t, rdb.Do(ctx, "JSON.MERGE", "key", "$", `{"f1": null, "f2":{"a":3, "b":4}, "f3":[2,4,6]}`).Err())
 		EqualJSON(t, `{"f2":{"a":3,"b":4},"f3":[2,4,6]}`, rdb.Do(ctx, "JSON.GET", "key").Val())
+	})
+
+	t.Run("MERGE returns error on invalid inputs", func(t *testing.T) {
+		// Setup: create a key with valid JSON
+		require.NoError(t, rdb.Do(ctx, "JSON.SET", "merge-err-key", "$", `{"a":1, "b":{"c":2}}`).Err())
+
+		// Invalid JSON as merge value should return an error, not silently succeed
+		require.ErrorContains(t, rdb.Do(ctx, "JSON.MERGE", "merge-err-key", "$.a", `not_valid_json`).Err(), "Invalid")
+
+		// Invalid jsonpath should also return an error
+		require.ErrorContains(t, rdb.Do(ctx, "JSON.MERGE", "merge-err-key", `[invalid`, `1`).Err(), "Expected")
+
+		// Verify the original value is unchanged after failed merges
+		EqualJSON(t, `{"a":1,"b":{"c":2}}`, rdb.Do(ctx, "JSON.GET", "merge-err-key").Val())
+
+		// Invalid JSON on non-existent key should also return an error
+		require.ErrorContains(t, rdb.Do(ctx, "JSON.MERGE", "non-existent-key", "$", `{broken`).Err(), "Invalid")
 	})
 
 	t.Run("Clear JSON values", func(t *testing.T) {
@@ -723,13 +744,13 @@ func testJSON(t *testing.T, configs util.KvrocksServerConfigs) {
 		//object
 		require.Equal(t, []interface{}{resultobject1}, rdb.Do(ctx, "JSON.RESP", "item:2", "$.connection").Val())
 		//string
-		var stringvalue = make([]interface{}, 0)
+		var stringvalue = make([]interface{}, 0, 1)
 		require.Equal(t, append(stringvalue, "Wireless Bluetooth in-ear headphones"), rdb.Do(ctx, "JSON.RESP", "item:2", "$.description").Val())
 		//bool
-		var boolvalue = make([]interface{}, 0)
+		var boolvalue = make([]interface{}, 0, 1)
 		require.Equal(t, append(boolvalue, "true"), rdb.Do(ctx, "JSON.RESP", "item:2", "$.connection.wireless").Val())
 		//int
-		var intvalue = make([]interface{}, 0)
+		var intvalue = make([]interface{}, 0, 1)
 		require.Equal(t, append(intvalue, int64(17)), rdb.Do(ctx, "JSON.RESP", "item:2", "$.stock").Val())
 		require.NoError(t, rdb.Do(ctx, "JSON.SET", "item:3", "$", `{ "c1": [ { "a2": 1, "b2": "John Doe", "c2": 30, "d2": [ "Developer", "Team Lead" ] }, { "a2": 2, "b2": "Jane Smith", "c2": 25, "d2": [ "Developer" ] } ] }`).Err())
 		require.Equal(t, []interface{}{int64(1), int64(2)}, rdb.Do(ctx, "JSON.RESP", "item:3", "$..a2").Val())
@@ -739,7 +760,7 @@ func testJSON(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.ErrorIs(t, rdb.Do(ctx, "JSON.RESP", "no_exists").Err(), redis.Nil)
 
 		//have key no find
-		require.Equal(t, make([]interface{}, 0), rdb.Do(ctx, "JSON.RESP", "item:2", "$.a").Val())
+		require.Equal(t, make([]interface{}, 0, 1), rdb.Do(ctx, "JSON.RESP", "item:2", "$.a").Val())
 
 	})
 }

@@ -18,6 +18,7 @@
  *
  */
 
+#include <algorithm>
 #include <cstdint>
 
 #include "commander.h"
@@ -207,6 +208,7 @@ class CommandSRandMember : public Commander {
       }
 
       count_ = *parse_result;
+      with_count_ = true;
     }
     return Commander::Parse(args);
   }
@@ -219,12 +221,18 @@ class CommandSRandMember : public Commander {
     if (!s.ok()) {
       return {Status::RedisExecErr, s.ToString()};
     }
-    *output = conn->SetOfBulkStrings(members);
+
+    if (with_count_) {
+      *output = redis::ArrayOfBulkStrings(members);
+    } else {
+      *output = members.empty() ? conn->NilString() : redis::BulkString(members.front());
+    }
     return Status::OK();
   }
 
  private:
   int count_ = 1;
+  bool with_count_ = false;
 };
 
 class CommandSMove : public Commander {
@@ -264,6 +272,64 @@ class CommandSDiff : public Commander {
   }
 };
 
+class CommandSDiffCard : public Commander {
+ public:
+  Status Parse(const std::vector<std::string> &args) override {
+    auto parse_numkeys = ParseInt<int64_t>(args[1], 10);
+    if (!parse_numkeys) {
+      return {Status::RedisParseErr, errValueNotInteger};
+    }
+    if (*parse_numkeys <= 0) {
+      return {Status::RedisParseErr, errValueMustBePositive};
+    }
+    if (*parse_numkeys > static_cast<int64_t>(args.size()) - 2) {
+      return {Status::RedisParseErr, errWrongNumOfArguments};
+    }
+    numkeys_ = *parse_numkeys;
+
+    CommandParser parser(args, 2 + numkeys_);
+    while (parser.Good()) {
+      if (parser.EatEqICase("limit") && parser.Good()) {
+        auto parse_limit = parser.TakeInt<int64_t>();
+        if (!parse_limit || *parse_limit < 0) {
+          return {Status::RedisParseErr, errLimitIsNegative};
+        }
+        limit_ = *parse_limit;
+      } else {
+        return parser.InvalidSyntax();
+      }
+    }
+    return Commander::Parse(args);
+  }
+
+  Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
+    std::vector<Slice> keys;
+    for (size_t i = 2; i < numkeys_ + 2; i++) {
+      keys.emplace_back(args_[i]);
+    }
+
+    redis::Set set_db(srv->storage, conn->GetNamespace());
+    uint64_t ret = 0;
+
+    auto s = set_db.DiffCard(ctx, keys, limit_, &ret);
+    if (!s.ok()) {
+      return {Status::RedisExecErr, s.ToString()};
+    }
+
+    *output = redis::Integer(ret);
+    return Status::OK();
+  }
+
+  static CommandKeyRange Range(const std::vector<std::string> &args) {
+    int num_key = *ParseInt<int>(args[1], 10);
+    return {2, 1 + num_key, 1};
+  }
+
+ private:
+  uint64_t numkeys_ = 0;
+  uint64_t limit_ = 0;
+};
+
 class CommandSUnion : public Commander {
  public:
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
@@ -283,6 +349,64 @@ class CommandSUnion : public Commander {
     *output = conn->SetOfBulkStrings(members);
     return Status::OK();
   }
+};
+
+class CommandSUnionCard : public Commander {
+ public:
+  Status Parse(const std::vector<std::string> &args) override {
+    auto numkeys = ParseInt<int64_t>(args[1], 10);
+    if (!numkeys) return {Status::RedisParseErr, errValueNotInteger};
+    if (*numkeys <= 0) return {Status::RedisParseErr, errValueMustBePositive};
+    if (*numkeys > static_cast<int64_t>(args.size()) - 2) {
+      return {Status::RedisParseErr, errWrongNumOfArguments};
+    }
+    numkeys_ = *numkeys;
+
+    CommandParser parser(args, 2 + numkeys_);
+    while (parser.Good()) {
+      if (parser.EatEqICase("approx")) {
+        approx_ = true;
+      } else if (parser.EatEqICase("limit") && parser.Good()) {
+        auto limit = parser.TakeInt<int64_t>();
+        if (!limit || *limit < 0) return {Status::RedisParseErr, errLimitIsNegative};
+        limit_ = *limit;
+      } else {
+        return parser.InvalidSyntax();
+      }
+    }
+    return Commander::Parse(args);
+  }
+
+  Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
+    std::vector<Slice> keys;
+    for (size_t i = 2; i < numkeys_ + 2; ++i) {
+      keys.emplace_back(args_[i]);
+    }
+    redis::Set set_db(srv->storage, conn->GetNamespace());
+    uint64_t cardinality = 0;
+    auto s = set_db.UnionCard(ctx, keys, approx_, limit_, &cardinality);
+    if (!s.ok()) return {Status::RedisExecErr, s.ToString()};
+    *output = redis::Integer(cardinality);
+    return Status::OK();
+  }
+
+  static CommandKeyRange Range(const std::vector<std::string> &args) {
+    auto numkeys = ParseInt<int64_t>(args[1], 10);
+    // An invalid numkeys is rejected in Parse, so fall back to treating the
+    // remaining arguments as keys instead of dereferencing an empty optional.
+    if (!numkeys || *numkeys <= 0) {
+      return {2, -1, 1};
+    }
+    // Clamp to the number of keys actually present before adding, so that a
+    // huge numkeys cannot overflow.
+    auto last_key = 1 + std::min<int64_t>(*numkeys, static_cast<int64_t>(args.size()) - 2);
+    return {2, static_cast<int>(last_key), 1};
+  }
+
+ private:
+  uint64_t numkeys_ = 0;
+  uint64_t limit_ = 0;
+  bool approx_ = false;
 };
 
 class CommandSInter : public Commander {
@@ -464,7 +588,9 @@ REDIS_REGISTER_COMMANDS(Set, MakeCmdAttr<CommandSAdd>("sadd", -3, "write", 1, 1,
                         MakeCmdAttr<CommandSRandMember>("srandmember", -2, "read-only slow", 1, 1, 1),
                         MakeCmdAttr<CommandSMove>("smove", 4, "write", 1, 2, 1),
                         MakeCmdAttr<CommandSDiff>("sdiff", -2, "read-only slow", 1, -1, 1),
+                        MakeCmdAttr<CommandSDiffCard>("sdiffcard", -3, "read-only slow", CommandSDiffCard::Range),
                         MakeCmdAttr<CommandSUnion>("sunion", -2, "read-only slow", 1, -1, 1),
+                        MakeCmdAttr<CommandSUnionCard>("sunioncard", -3, "read-only slow", CommandSUnionCard::Range),
                         MakeCmdAttr<CommandSInter>("sinter", -2, "read-only slow", 1, -1, 1),
                         MakeCmdAttr<CommandSInterCard>("sintercard", -3, "read-only slow", CommandSInterCard::Range),
                         MakeCmdAttr<CommandSDiffStore>("sdiffstore", -3, "write slow", 1, -1, 1),

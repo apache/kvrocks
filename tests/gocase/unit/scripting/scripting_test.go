@@ -21,6 +21,7 @@ package scripting
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"math/big"
 	"testing"
@@ -31,6 +32,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/slices"
 )
+
+//go:embed luajit_bytecode_dos.lua
+var luaJITBytecodeDoSPayload string
 
 func TestScripting(t *testing.T) {
 	srv := util.StartServer(t, map[string]string{"resp3-enabled": "no"})
@@ -84,6 +88,17 @@ func TestScripting(t *testing.T) {
 		r := rdb.Eval(ctx, `return {err='this is an error'}`, []string{})
 		require.EqualError(t, r.Err(), "this is an error")
 		require.Nil(t, r.Val())
+	})
+
+	t.Run("EVAL - Lua error reply strips embedded CRLF", func(t *testing.T) {
+		c := srv.NewTCPClient()
+		defer func() { require.NoError(t, c.Close()) }()
+
+		require.NoError(t, c.WriteArgs("EVAL", "return redis.error_reply('ERR injected\\r\\n+INJECTED\\r\\n')", "0"))
+		c.MustRead(t, "-ERR injected+INJECTED")
+
+		require.NoError(t, c.WriteArgs("PING"))
+		c.MustRead(t, "+PONG")
 	})
 
 	t.Run("Script return recursive object", func(t *testing.T) {
@@ -924,4 +939,61 @@ func TestEvalScriptInStrictMode(t *testing.T) {
 
 		require.NoError(t, rdb.Eval(ctx, "return redis.call('set', 'a', 1)", []string{}).Err())
 	})
+}
+
+func TestLuaJITBytecodeDoS(t *testing.T) {
+	if !util.LuaJITEnable() {
+		t.Skip("LuaJIT bytecode DoS test runs only when LuaJIT is enabled.")
+	}
+
+	srv := util.StartServer(t, map[string]string{"resp3-enabled": "no"})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	r := rdb.Eval(ctx, luaJITBytecodeDoSPayload, nil)
+	require.NoError(t, r.Err())
+	require.Equal(t, []interface{}{"load_failed:attempt to load chunk with wrong mode"}, r.Val())
+	require.NoError(t, rdb.Ping(ctx).Err())
+}
+
+// TestScriptEvalDeeplyNestedTableReply is a regression test for a deeply
+// self-nested Lua reply that used to overflow the stack and crash the server.
+func TestScriptEvalDeeplyNestedTableReply(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	require.Equal(t, "PONG", rdb.Ping(ctx).Val())
+
+	require.NoError(t, rdb.Eval(ctx, `local t={} for i=1,50 do t={t} end return t`, nil).Err())
+
+	// One script per recursive conversion site in ReplyToRedisReply
+	const depth = 200000
+	for name, format := range map[string]string{
+		"array element":               `local t={} for i=1,%d do t={t} end return t`,
+		"array element after sibling": `local t={} for i=1,%d do t={t} end return {1, t, 3}`,
+		"map key":                     `local t={} for i=1,%d do t={t} end return {map={[t]=1}}`,
+		"map value":                   `local t={} for i=1,%d do t={t} end return {map={key=t}}`,
+		"set entry":                   `local t={} for i=1,%d do t={t} end return {set={[t]=true}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := rdb.Eval(ctx, fmt.Sprintf(format, depth), nil).Err()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "reached lua stack limit")
+
+			// confirm the error path left the Lua stack top in a good state
+			require.Equal(t, []interface{}{int64(1), int64(2), int64(3)},
+				rdb.Eval(ctx, `return {1, 2, 3}`, nil).Val())
+		})
+	}
+
+	require.Eventually(t, func() bool {
+		return rdb.Ping(ctx).Val() == "PONG"
+	}, 5*time.Second, 100*time.Millisecond)
 }

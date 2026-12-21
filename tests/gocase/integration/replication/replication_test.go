@@ -91,6 +91,55 @@ func TestClusterReplication(t *testing.T) {
 	})
 }
 
+func TestReplicationPubSubSkipsOldMessages(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	masterSrv := util.StartServer(t, map[string]string{})
+	defer masterSrv.Close()
+	masterClient := masterSrv.NewClient()
+	defer func() { require.NoError(t, masterClient.Close()) }()
+	require.NoError(t, masterClient.Publish(ctx, "news", "old message").Err())
+	require.NoError(t, masterClient.Do(ctx, "MPUBLISH", "news", "old message 2", "old message 3").Err())
+
+	replicaSrv := util.StartServer(t, map[string]string{})
+	defer replicaSrv.Close()
+	replicaClient := replicaSrv.NewClient()
+	defer func() { require.NoError(t, replicaClient.Close()) }()
+	pubsub := replicaClient.Subscribe(ctx, "news")
+	defer func() { require.NoError(t, pubsub.Close()) }()
+	_, err := pubsub.ReceiveTimeout(ctx, 5*time.Second)
+	require.NoError(t, err)
+
+	util.SlaveOf(t, replicaClient, masterSrv)
+	util.WaitForOffsetSync(t, masterClient, replicaClient, 10*time.Second)
+	require.Equal(t, "1", util.FindInfoEntry(masterClient, "sync_partial_ok"))
+
+	require.NoError(t, masterClient.Publish(ctx, "news", "new message").Err())
+	message, err := pubsub.ReceiveTimeout(ctx, 5*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, &redis.Message{Channel: "news", Payload: "new message"}, message)
+
+	// Messages published while the replica is reconnecting must still be delivered.
+	require.NoError(t, masterClient.ConfigSet(ctx, "requirepass", "secret").Err())
+	_, err = masterClient.ClientKillByFilter(ctx, "type", "slave").Result()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return util.FindInfoEntry(replicaClient, "master_link_status") == "down"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, masterClient.Publish(ctx, "news", "disconnected message").Err())
+	require.NoError(t, masterClient.ConfigSet(ctx, "requirepass", "").Err())
+	util.WaitForOffsetSync(t, masterClient, replicaClient, 10*time.Second)
+	require.Equal(t, "2", util.FindInfoEntry(masterClient, "sync_partial_ok"))
+
+	require.NoError(t, masterClient.Do(ctx, "MPUBLISH", "news", "new message 2", "new message 3").Err())
+	for _, payload := range []string{"disconnected message", "new message 2", "new message 3"} {
+		message, err = pubsub.ReceiveTimeout(ctx, 5*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, &redis.Message{Channel: "news", Payload: payload}, message)
+	}
+}
+
 func TestReplicationWithHostname(t *testing.T) {
 	t.Parallel()
 	srvA := util.StartServer(t, map[string]string{})
@@ -115,6 +164,62 @@ func TestReplicationWithHostname(t *testing.T) {
 			return rdbA.Get(ctx, "mykey").Val() == "foo"
 		}, 50*time.Second, 100*time.Millisecond)
 	})
+}
+
+func TestReplicationTransferCommandsRequireAdminPermission(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{
+		"requirepass": "admin",
+	})
+	defer srv.Close()
+
+	ctx := context.Background()
+	adminClient := srv.NewClientWithOption(&redis.Options{Password: "admin"})
+	defer func() { require.NoError(t, adminClient.Close()) }()
+
+	require.NoError(t, adminClient.Do(ctx, "NAMESPACE", "ADD", "test_ns", "test_token").Err())
+
+	userClient := srv.NewClientWithOption(&redis.Options{Password: "test_token"})
+	defer func() { require.NoError(t, userClient.Close()) }()
+
+	for _, cmd := range []struct {
+		name string
+		args []interface{}
+	}{
+		{name: "PSYNC", args: []interface{}{"1"}},
+		{name: "_FETCH_META"},
+		{name: "_FETCH_FILE", args: []interface{}{"MANIFEST-000001"}},
+	} {
+		t.Run(cmd.name, func(t *testing.T) {
+			args := append([]interface{}{cmd.name}, cmd.args...)
+			require.ErrorContains(t, userClient.Do(ctx, args...).Err(), "admin permission required to perform the command")
+		})
+	}
+}
+
+func TestReplicationPSyncWithPipelinedCommands(t *testing.T) {
+	t.Parallel()
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	offset, err := strconv.ParseUint(util.FindInfoEntry(rdb, "master_repl_offset"), 10, 64)
+	require.NoError(t, err)
+
+	c := srv.NewTCPClient()
+	defer func() { require.NoError(t, c.Close()) }()
+
+	// Send PSYNC and the commands behind it in one write, so they are read in the same batch
+	require.NoError(t, c.Write(fmt.Sprintf("PSYNC %d\r\nPING\r\nSET foo bar\r\n", offset+1)))
+	c.MustRead(t, "+OK")
+
+	// The replication thread owns the connection after PSYNC,
+	// so the worker must not execute the commands queued behind it
+	require.Never(t, func() bool {
+		return rdb.Exists(ctx, "foo").Val() == 1
+	}, time.Second, 50*time.Millisecond)
 }
 
 func TestReplicationLoading(t *testing.T) {
@@ -170,6 +275,8 @@ func TestReplicationBasics(t *testing.T) {
 		redis.Z{Score: 2, Member: "b"},
 		redis.Z{Score: 3, Member: "c"},
 	).Err())
+	require.NoError(t, masterClient.Do(ctx, "cf.reserve", "mycf", "1000").Err())
+	require.NoError(t, masterClient.Do(ctx, "cf.add", "mycf", "item0").Err())
 
 	slave := util.StartServer(t, map[string]string{})
 	defer slave.Close()
@@ -195,6 +302,7 @@ func TestReplicationBasics(t *testing.T) {
 		require.Equal(t, masterClient.ZRangeWithScores(ctx, "myzset", 0, -1),
 			slaveClient.ZRangeWithScores(ctx, "myzset", 0, -1))
 		require.Equal(t, masterClient.SMembers(ctx, "myhash"), slaveClient.SMembers(ctx, "myhash"))
+		require.Equal(t, "MBbloomCF", slaveClient.Type(ctx, "mycf").Val())
 	})
 
 	t.Run("The link status should be up", func(t *testing.T) {
@@ -206,6 +314,16 @@ func TestReplicationBasics(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return slaveClient.Get(ctx, "mykey").Val() == "bar"
 		}, 50*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("Cuckoo filter updates should replicate", func(t *testing.T) {
+		require.NoError(t, masterClient.Do(ctx, "cf.add", "mycf", "item1").Err())
+		util.WaitForOffsetSync(t, masterClient, slaveClient, 5*time.Second)
+		require.Equal(t, "MBbloomCF", slaveClient.Type(ctx, "mycf").Val())
+
+		require.NoError(t, masterClient.Do(ctx, "cf.add", "mycf", "item2").Err())
+		util.WaitForOffsetSync(t, masterClient, slaveClient, 5*time.Second)
+		require.Equal(t, "MBbloomCF", slaveClient.Type(ctx, "mycf").Val())
 	})
 
 	t.Run("FLUSHALL should be replicated", func(t *testing.T) {
@@ -329,7 +447,9 @@ func TestReplicationWithLimitSpeed(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return slave.LogFileMatches(t, ".*skip count: 1.*")
 		}, 50*time.Second, 1000*time.Millisecond)
-		util.WaitForOffsetSync(t, masterClient, slaveClient, 50*time.Second)
+		require.Eventually(t, func() bool {
+			return util.FindInfoEntry(slaveClient, "master_link_status") == "up"
+		}, 30*time.Second, 100*time.Millisecond)
 		require.Equal(t, "b", slaveClient.Get(ctx, "a").Val())
 	})
 }
@@ -344,7 +464,9 @@ func TestReplicationShareCheckpoint(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, masterClient.Set(ctx, "a", "b", 0).Err())
 	require.NoError(t, masterClient.Do(ctx, "compact").Err())
-	time.Sleep(time.Second)
+	require.Eventually(t, func() bool {
+		return util.FindInfoEntry(masterClient, "is_compacting") == "no"
+	}, 10*time.Second, 100*time.Millisecond)
 
 	slave1 := util.StartServer(t, map[string]string{})
 	defer slave1.Close()

@@ -109,6 +109,7 @@ func TestScanEmptyKey(t *testing.T) {
 	require.NoError(t, rdb.Set(ctx, "", "empty", 0).Err())
 	require.NoError(t, rdb.Set(ctx, "foo", "bar", 0).Err())
 	require.Equal(t, []string{"", "foo"}, scanAll(t, rdb))
+	require.Equal(t, []string{"", "foo"}, scanAll(t, rdb, "count", 1))
 
 	require.NoError(t, rdb.SAdd(ctx, "sadd_key", "", "fab", "fiz", "foobar").Err())
 	keys, _, err := rdb.SScan(ctx, "sadd_key", 0, "*", 10000).Result()
@@ -116,6 +117,29 @@ func TestScanEmptyKey(t *testing.T) {
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
 	require.Equal(t, []string{"", "fab", "fiz", "foobar"}, keys)
+
+	require.NoError(t, rdb.HSet(ctx, "hash_key", "", "v", "fab", "v").Err())
+	require.NoError(t, rdb.ZAdd(ctx, "zset_key", redis.Z{Score: 1, Member: ""}, redis.Z{Score: 2, Member: "fab"}).Err())
+	require.NoError(t, rdb.SAdd(ctx, "empty_sadd_key", "").Err())
+	require.NoError(t, rdb.HSet(ctx, "empty_hash_key", "", "v").Err())
+	require.NoError(t, rdb.ZAdd(ctx, "empty_zset_key", redis.Z{Score: 1, Member: ""}).Err())
+	for _, cmd := range [][]string{{"SSCAN", "sadd_key"}, {"HSCAN", "hash_key"}, {"ZSCAN", "zset_key"},
+		{"SSCAN", "empty_sadd_key"}, {"HSCAN", "empty_hash_key"}, {"ZSCAN", "empty_zset_key"}} {
+		var members []string
+		c := "0"
+		for i := 0; i < 10; i++ {
+			rs := rdb.Do(ctx, cmd[0], cmd[1], c, "COUNT", 1).Val().([]interface{})
+			c = rs[0].(string)
+			for _, m := range rs[1].([]interface{}) {
+				members = append(members, fmt.Sprint(m))
+			}
+			if c == "0" {
+				break
+			}
+		}
+		require.Equal(t, "0", c, cmd)
+		require.Contains(t, members, "", cmd)
+	}
 }
 
 func TestScanWithNumberCursor(t *testing.T) {
@@ -465,6 +489,12 @@ func ScanTest(t *testing.T, rdb *redis.Client, ctx context.Context) {
 		require.NoError(t, rdb.Do(ctx, "bf.reserve", "MBbloomtype3", "0.02", "1000").Err())
 		require.Equal(t, []string{"MBbloomtype1", "MBbloomtype2", "MBbloomtype3"}, scanAll(t, rdb, "match", "MBbloomtype*", "type", "MBbloom--"))
 		require.Equal(t, []string{"MBbloomtype1", "MBbloomtype2", "MBbloomtype3"}, scanAll(t, rdb, "match", "MBbloomtype*", "count", "3", "type", "MBbloom--"))
+		//MBbloomCF type
+		require.NoError(t, rdb.Do(ctx, "cf.reserve", "MBbloomCFtype1", "1000").Err())
+		require.NoError(t, rdb.Do(ctx, "cf.reserve", "MBbloomCFtype2", "1000").Err())
+		require.NoError(t, rdb.Do(ctx, "cf.reserve", "MBbloomCFtype3", "1000").Err())
+		require.Equal(t, []string{"MBbloomCFtype1", "MBbloomCFtype2", "MBbloomCFtype3"}, scanAll(t, rdb, "match", "MBbloomCFtype*", "type", "MBbloomCF"))
+		require.Equal(t, []string{"MBbloomCFtype1", "MBbloomCFtype2", "MBbloomCFtype3"}, scanAll(t, rdb, "match", "MBbloomCFtype*", "count", "3", "type", "MBbloomCF"))
 		//ReJSON-RL type
 		require.NoError(t, rdb.Do(ctx, "JSON.SET", "ReJSONtype1", "$", ` {"x":1, "y":2} `).Err())
 		require.NoError(t, rdb.Do(ctx, "JSON.SET", "ReJSONtype2", "$", ` {"x":1, "y":2} `).Err())
@@ -474,6 +504,36 @@ func ScanTest(t *testing.T, rdb *redis.Client, ctx context.Context) {
 		//invalid type
 		util.ErrorRegexp(t, rdb.Do(ctx, "SCAN", "0", "count", "1", "match", "a*", "type", "hi").Err(), "Invalid type")
 
+	})
+
+	t.Run("SCAN delete cursor key between iterations", func(t *testing.T) {
+		require.NoError(t, rdb.FlushDB(ctx).Err())
+		const total = 50
+		expected := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			key := fmt.Sprintf("scan-del:%04d", i)
+			expected = append(expected, key)
+			require.NoError(t, rdb.Set(ctx, key, "x", 0).Err())
+		}
+
+		var deleted []string
+		c := "0"
+		for {
+			cursor, keys := scan(t, rdb, c, "match", "scan-del:*", "count", 5)
+			if len(keys) > 0 {
+				require.NoError(t, rdb.Unlink(ctx, keys...).Err())
+				deleted = append(deleted, keys...)
+			}
+			c = cursor
+			if c == "0" {
+				break
+			}
+		}
+
+		slices.Sort(deleted)
+		deleted = slices.Compact(deleted)
+		require.Equal(t, expected, deleted)
+		require.Empty(t, scanAll(t, rdb, "match", "scan-del:*"))
 	})
 
 }

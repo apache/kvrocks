@@ -22,11 +22,13 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,6 +144,16 @@ var streamTests = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.NoError(t, rdb.Del(ctx, "mystream").Err())
 		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: "1-18446744073709551615", Values: []string{"a", "b"}}).Err())
 		require.ErrorContains(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: "1-*", Values: []string{"c", "d"}}).Err(), "ERR")
+	})
+
+	t.Run("XADD rejects IDs above the maximum entry ID", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "mystream").Err())
+		for _, id := range []string{"18446744073709551615-0", "18446744073709551615-18446744073709551615", "18446744073709551615-*"} {
+			require.ErrorContains(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: id, Values: []string{"a", "b"}}).Err(),
+				"The stream has exhausted the last possible ID")
+		}
+		require.EqualValues(t, int64(0), rdb.XLen(ctx, "mystream").Val())
+		require.Empty(t, rdb.XRange(ctx, "mystream", "-", "+").Val())
 	})
 
 	t.Run("XADD 0-* should succeed", func(t *testing.T) {
@@ -502,6 +514,121 @@ var streamTests = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.Subset(t, items[0].Values, map[string]interface{}{"foo": "value0"})
 		require.Subset(t, items[1].Values, map[string]interface{}{"foo": "value2"})
 	})
+	t.Run("XDEL with repeated IDs counts each entry once", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "somestream").Err())
+		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "somestream", ID: "1-0", Values: []string{"foo", "value0"}}).Err())
+		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "somestream", ID: "2-0", Values: []string{"foo", "value1"}}).Err())
+		// A repeated ID must be counted once; the stream length must stay consistent.
+		require.EqualValues(t, 1, rdb.XDel(ctx, "somestream", "1-0", "1-0").Val())
+		require.EqualValues(t, 1, rdb.XLen(ctx, "somestream").Val())
+		items := rdb.XRange(ctx, "somestream", "-", "+").Val()
+		require.Len(t, items, 1)
+		require.Equal(t, "2-0", items[0].ID)
+		// Deleting the last entry with repeats must not underflow the length.
+		require.EqualValues(t, 1, rdb.XDel(ctx, "somestream", "2-0", "2-0", "2-0").Val())
+		require.EqualValues(t, 0, rdb.XLen(ctx, "somestream").Val())
+	})
+	t.Run("XDEL keeps first and last entry metadata on surviving entries", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			ids             []string
+			survivor        string
+			maxDeletedEntry string
+		}{
+			{name: "first entry", ids: []string{"2-0", "1-0"}, survivor: "3-0", maxDeletedEntry: "2-0"},
+			{name: "last entry", ids: []string{"2-0", "3-0"}, survivor: "1-0", maxDeletedEntry: "3-0"},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				require.NoError(t, rdb.Del(ctx, "somestream").Err())
+				for _, id := range []string{"1-0", "2-0", "3-0"} {
+					require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "somestream", ID: id, Values: []string{"foo", "bar"}}).Err())
+				}
+				require.EqualValues(t, 2, rdb.XDel(ctx, "somestream", test.ids...).Val())
+
+				info, err := rdb.XInfoStream(ctx, "somestream").Result()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, info.Length)
+				require.Equal(t, test.survivor, info.FirstEntry.ID)
+				require.Equal(t, test.survivor, info.LastEntry.ID)
+				require.Equal(t, test.survivor, info.RecordedFirstEntryID)
+				require.Equal(t, test.maxDeletedEntry, info.MaxDeletedEntryID)
+
+				require.EqualValues(t, 0, rdb.XTrimMinID(ctx, "somestream", test.survivor).Val())
+				entries := rdb.XRange(ctx, "somestream", "-", "+").Val()
+				require.Len(t, entries, 1)
+				require.Equal(t, test.survivor, entries[0].ID)
+			})
+		}
+	})
+
+	t.Run("XDEL advances first and last entry metadata independently", func(t *testing.T) {
+		tests := []struct {
+			name            string
+			entryIDs        []string
+			deleteIDs       []string
+			survivors       []string
+			maxDeletedEntry string
+		}{
+			{
+				name:            "prefix deletion",
+				entryIDs:        []string{"1-0", "2-0", "3-0", "4-0"},
+				deleteIDs:       []string{"2-0", "1-0"},
+				survivors:       []string{"3-0", "4-0"},
+				maxDeletedEntry: "2-0",
+			},
+			{
+				name:            "suffix deletion",
+				entryIDs:        []string{"1-0", "2-0", "3-0", "4-0"},
+				deleteIDs:       []string{"3-0", "4-0"},
+				survivors:       []string{"1-0", "2-0"},
+				maxDeletedEntry: "4-0",
+			},
+			{
+				name:            "prefix and suffix deletion with surviving middle",
+				entryIDs:        []string{"1-0", "2-0", "3-0", "4-0", "5-0", "6-0"},
+				deleteIDs:       []string{"2-0", "1-0", "5-0", "6-0"},
+				survivors:       []string{"3-0", "4-0"},
+				maxDeletedEntry: "6-0",
+			},
+			{
+				name:            "full deletion",
+				entryIDs:        []string{"1-0", "2-0", "3-0", "4-0"},
+				deleteIDs:       []string{"1-0", "2-0", "3-0", "4-0"},
+				maxDeletedEntry: "4-0",
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				require.NoError(t, rdb.Del(ctx, "somestream").Err())
+				for _, id := range test.entryIDs {
+					require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "somestream", ID: id, Values: []string{"foo", "bar"}}).Err())
+				}
+				require.EqualValues(t, len(test.deleteIDs), rdb.XDel(ctx, "somestream", test.deleteIDs...).Val())
+
+				info, err := rdb.XInfoStream(ctx, "somestream").Result()
+				require.NoError(t, err)
+				require.EqualValues(t, len(test.survivors), info.Length)
+				require.Equal(t, test.maxDeletedEntry, info.MaxDeletedEntryID)
+				if len(test.survivors) == 0 {
+					require.Empty(t, info.FirstEntry.ID)
+					require.Empty(t, info.LastEntry.ID)
+					require.Equal(t, "0-0", info.RecordedFirstEntryID)
+				} else {
+					require.Equal(t, test.survivors[0], info.FirstEntry.ID)
+					require.Equal(t, test.survivors[len(test.survivors)-1], info.LastEntry.ID)
+					require.Equal(t, test.survivors[0], info.RecordedFirstEntryID)
+					require.EqualValues(t, 0, rdb.XTrimMinID(ctx, "somestream", test.survivors[0]).Val())
+				}
+
+				entries := rdb.XRange(ctx, "somestream", "-", "+").Val()
+				require.Len(t, entries, len(test.survivors))
+				for i, id := range test.survivors {
+					require.Equal(t, id, entries[i].ID)
+				}
+			})
+		}
+	})
 
 	// Here the idea is to check the consistency of the stream data structure as we remove all the elements down to zero elements.
 	t.Run("XDEL fuzz test", func(t *testing.T) {
@@ -648,6 +775,85 @@ var streamTests = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, "3-0", items[0].ID)
 		require.EqualValues(t, "4-0", items[1].ID)
 		require.EqualValues(t, "5-0", items[2].ID)
+	})
+
+	t.Run("XTRIM removing every entry keeps the consumer group and its PEL", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "mystream").Err())
+		for i := 1; i <= 3; i++ {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: fmt.Sprintf("%d-0", i), Values: []string{"f", "v"}}).Err())
+		}
+		require.NoError(t, rdb.XGroupCreate(ctx, "mystream", "g1", "0").Err())
+		require.NoError(t, rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    "g1",
+			Consumer: "c1",
+			Streams:  []string{"mystream", ">"},
+			Count:    3,
+		}).Err())
+
+		require.NoError(t, rdb.XTrimMinID(ctx, "mystream", "4-0").Err())
+		require.EqualValues(t, 0, rdb.XLen(ctx, "mystream").Val())
+
+		groups := rdb.XInfoGroups(ctx, "mystream").Val()
+		require.Len(t, groups, 1)
+		require.EqualValues(t, "g1", groups[0].Name)
+		require.EqualValues(t, 3, groups[0].Pending)
+		require.EqualValues(t, "3-0", groups[0].LastDeliveredID)
+
+		// groups[0].Pending above is only the count cached in group metadata; read the PEL
+		// subkeys back with XPENDING's extended form to prove the entries themselves survived
+		// the range tombstone (which stops at the first group/consumer/PEL subkey).
+		pending, err := rdb.XPendingExt(ctx, &redis.XPendingExtArgs{
+			Stream: "mystream",
+			Group:  "g1",
+			Start:  "-",
+			End:    "+",
+			Count:  10,
+		}).Result()
+		require.NoError(t, err)
+		require.Len(t, pending, 3)
+		require.EqualValues(t, "1-0", pending[0].ID)
+		require.EqualValues(t, "2-0", pending[1].ID)
+		require.EqualValues(t, "3-0", pending[2].ID)
+	})
+
+	t.Run("XADD after trimming a stream to empty keeps the new entries visible", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "mystream").Err())
+		for i := 1; i <= 3; i++ {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: fmt.Sprintf("%d-0", i), Values: []string{"f", "v"}}).Err())
+		}
+		require.NoError(t, rdb.XTrimMaxLen(ctx, "mystream", 0).Err())
+		require.EqualValues(t, 0, rdb.XLen(ctx, "mystream").Val())
+
+		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: "4-0", Values: []string{"f", "v"}}).Err())
+		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: "5-0", Values: []string{"f", "v"}}).Err())
+		items := rdb.XRange(ctx, "mystream", "-", "+").Val()
+		require.Len(t, items, 2)
+		require.EqualValues(t, "4-0", items[0].ID)
+		require.EqualValues(t, "5-0", items[1].ID)
+	})
+
+	t.Run("repeated XTRIM MINID interleaved with XADD keeps exact survivors and bookkeeping", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "mystream").Err())
+		for i := 1; i <= 4; i++ {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: fmt.Sprintf("%d-0", i), Values: []string{"f", "v"}}).Err())
+		}
+		require.NoError(t, rdb.XTrimMinID(ctx, "mystream", "3-0").Err())
+		require.EqualValues(t, 2, rdb.XLen(ctx, "mystream").Val())
+
+		for i := 5; i <= 6; i++ {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: fmt.Sprintf("%d-0", i), Values: []string{"f", "v"}}).Err())
+		}
+		require.NoError(t, rdb.XTrimMinID(ctx, "mystream", "5-0").Err())
+
+		items := rdb.XRange(ctx, "mystream", "-", "+").Val()
+		require.Len(t, items, 2)
+		require.EqualValues(t, "5-0", items[0].ID)
+		require.EqualValues(t, "6-0", items[1].ID)
+
+		r := rdb.XInfoStreamFull(ctx, "mystream", 0).Val()
+		require.Equal(t, "5-0", r.RecordedFirstEntryID)
+		require.Equal(t, "4-0", r.MaxDeletedEntryID)
+		require.EqualValues(t, 6, r.EntriesAdded)
 	})
 
 	t.Run("XADD with LIMIT consecutive calls", func(t *testing.T) {
@@ -2155,6 +2361,42 @@ func TestStreamOffset(t *testing.T) {
 		// add xpending to this test case when it is supported
 	})
 
+	t.Run("XAUTOCLAIM decrements pending_number when sweeping deleted entries", func(t *testing.T) {
+		streamName := "x"
+		groupName := "grp"
+		require.NoError(t, rdb.Del(ctx, streamName).Err())
+		for _, id := range []string{"1-0", "2-0", "3-0"} {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{
+				Stream: streamName,
+				ID:     id,
+				Values: map[string]interface{}{"f": "v"},
+			}).Err())
+		}
+		require.NoError(t, rdb.XGroupCreate(ctx, streamName, groupName, "0").Err())
+
+		// Alice reads all three, so the group and the consumer each hold 3 pending.
+		require.NoError(t, rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+			Group:    groupName,
+			Consumer: "Alice",
+			Count:    10,
+			Streams:  []string{streamName, ">"},
+		}).Err())
+		require.Equal(t, int64(3), rdb.XInfoGroups(ctx, streamName).Val()[0].Pending)
+		consumers := rdb.XInfoConsumers(ctx, streamName, groupName).Val()
+		require.Len(t, consumers, 1)
+		require.Equal(t, int64(3), consumers[0].Pending)
+
+		// Delete the entries so their PEL records dangle, then let XAUTOCLAIM sweep them.
+		// Before the fix the sweep dropped the records without decrementing pending_number.
+		require.NoError(t, rdb.XDel(ctx, streamName, "1-0", "2-0", "3-0").Err())
+		require.NoError(t, rdb.Do(ctx, "XAUTOCLAIM", streamName, groupName, "Bob", 0, "0-0").Err())
+
+		require.Equal(t, int64(0), rdb.XInfoGroups(ctx, streamName).Val()[0].Pending)
+		for _, c := range rdb.XInfoConsumers(ctx, streamName, groupName).Val() {
+			require.Equalf(t, int64(0), c.Pending, "consumer %s should have 0 pending", c.Name)
+		}
+	})
+
 	t.Run("XAUTOCLAIM with out of range count", func(t *testing.T) {
 		err := rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
 			Stream:   "x",
@@ -2503,6 +2745,146 @@ func TestStreamOffset(t *testing.T) {
 		require.ErrorContains(t, rdb.Do(ctx, "XREVRANGE", "mystream").Err(), "wrong number of arguments")
 		require.ErrorContains(t, rdb.Do(ctx, "XREVRANGE", "mystream", "+").Err(), "wrong number of arguments")
 	})
+
+	t.Run("XPENDING with specific end ID should filter correctly", func(t *testing.T) {
+		streamKey := "xpending-endid-test"
+		group := "grp"
+		consumer := "con"
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+
+		id1, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, Values: []string{"f", "1"}}).Result()
+		require.NoError(t, err)
+		id2, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, Values: []string{"f", "2"}}).Result()
+		require.NoError(t, err)
+		id3, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, Values: []string{"f", "3"}}).Result()
+		require.NoError(t, err)
+
+		require.NoError(t, rdb.XGroupCreateMkStream(ctx, streamKey, group, "0").Err())
+		// Read all entries so they become pending
+		_, err = rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: group, Consumer: consumer, Streams: []string{streamKey, ">"}, Count: 10}).Result()
+		require.NoError(t, err)
+
+		// XPENDING extended form: each row is [id, consumer, idle_ms, delivery_count].
+		assertXPendingExtRow := func(t *testing.T, row interface{}, wantID string) {
+			t.Helper()
+			fields, ok := row.([]interface{})
+			require.True(t, ok)
+			require.Len(t, fields, 4)
+			gotID, ok := fields[0].(string)
+			require.True(t, ok)
+			require.Equal(t, wantID, gotID)
+			gotConsumer, ok := fields[1].(string)
+			require.True(t, ok)
+			require.Equal(t, consumer, gotConsumer)
+			require.GreaterOrEqual(t, fields[2], int64(0))
+			require.EqualValues(t, 1, fields[3])
+		}
+
+		// XPENDING extended form: same ID range rules as XRANGE (see Redis docs). Use XPENDING with end_id = id1.
+		result, err := rdb.Do(ctx, "XPENDING", streamKey, group, id1, id1, "10").Result()
+		require.NoError(t, err)
+		entries, ok := result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, entries, 1, "XPENDING with end_id=id1 should return only 1 entry")
+		assertXPendingExtRow(t, entries[0], id1)
+
+		// Use XPENDING with range [id1, id2] (should return 2 entries).
+		result, err = rdb.Do(ctx, "XPENDING", streamKey, group, id1, id2, "10").Result()
+		require.NoError(t, err)
+		entries, ok = result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, entries, 2, "XPENDING with range [id1,id2] should return 2 entries")
+		assertXPendingExtRow(t, entries[0], id1)
+		assertXPendingExtRow(t, entries[1], id2)
+
+		// Use XPENDING with range [id1, id3] (should return all 3 entries).
+		result, err = rdb.Do(ctx, "XPENDING", streamKey, group, id1, id3, "10").Result()
+		require.NoError(t, err)
+		entries, ok = result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, entries, 3, "XPENDING with range [id1,id3] should return 3 entries")
+		assertXPendingExtRow(t, entries[0], id1)
+		assertXPendingExtRow(t, entries[1], id2)
+		assertXPendingExtRow(t, entries[2], id3)
+
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+	})
+
+	t.Run("XPENDING with incomplete end ID should include the whole millisecond", func(t *testing.T) {
+		streamKey := "xpending-incomplete-end-test"
+		group := "grp"
+		consumer := "con"
+		ids := []string{"1-0", "1-1", "1-2"}
+
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+		for i, id := range ids {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, ID: id, Values: []string{"f", strconv.Itoa(i)}}).Err())
+		}
+
+		require.NoError(t, rdb.XGroupCreateMkStream(ctx, streamKey, group, "0").Err())
+		_, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: group, Consumer: consumer, Streams: []string{streamKey, ">"}, Count: 10}).Result()
+		require.NoError(t, err)
+
+		result, err := rdb.Do(ctx, "XPENDING", streamKey, group, "1", "1", "10").Result()
+		require.NoError(t, err)
+		entries, ok := result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, entries, 3, "XPENDING 1 1 should include every pending entry in millisecond 1, matching Redis")
+
+		for i, entry := range entries {
+			fields, ok := entry.([]interface{})
+			require.True(t, ok)
+			require.Len(t, fields, 4)
+			gotID, ok := fields[0].(string)
+			require.True(t, ok)
+			require.Equal(t, ids[i], gotID)
+			gotConsumer, ok := fields[1].(string)
+			require.True(t, ok)
+			require.Equal(t, consumer, gotConsumer)
+			require.GreaterOrEqual(t, fields[2], int64(0))
+			require.EqualValues(t, 1, fields[3])
+		}
+
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+	})
+
+	t.Run("XPENDING with exclusive start should match Redis", func(t *testing.T) {
+		streamKey := "xpending-exclusive-start-test"
+		group := "grp"
+		consumer := "con"
+		ids := []string{"1-0", "1-1", "1-2"}
+
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+		for i, id := range ids {
+			require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, ID: id, Values: []string{"f", strconv.Itoa(i)}}).Err())
+		}
+
+		require.NoError(t, rdb.XGroupCreateMkStream(ctx, streamKey, group, "0").Err())
+		_, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: group, Consumer: consumer, Streams: []string{streamKey, ">"}, Count: 10}).Result()
+		require.NoError(t, err)
+
+		result, err := rdb.Do(ctx, "XPENDING", streamKey, group, "(1-0", "+", "10").Result()
+		require.NoError(t, err)
+		entries, ok := result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, entries, 2, "XPENDING (1-0 + 10 should exclude the first pending entry, matching Redis")
+
+		for i, entry := range entries {
+			fields, ok := entry.([]interface{})
+			require.True(t, ok)
+			require.Len(t, fields, 4)
+			gotID, ok := fields[0].(string)
+			require.True(t, ok)
+			require.Equal(t, ids[i+1], gotID)
+			gotConsumer, ok := fields[1].(string)
+			require.True(t, ok)
+			require.Equal(t, consumer, gotConsumer)
+			require.GreaterOrEqual(t, fields[2], int64(0))
+			require.EqualValues(t, 1, fields[3])
+		}
+
+		require.NoError(t, rdb.Del(ctx, streamKey).Err())
+	})
 }
 
 func parseStreamEntryID(id string) (ts int64, seqNum int64) {
@@ -2512,4 +2894,245 @@ func parseStreamEntryID(id string) (ts int64, seqNum int64) {
 	seqNum, _ = strconv.ParseInt(values[1], 10, 64)
 
 	return
+}
+
+func TestBlockingXReadWokenByTransaction(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	const readers = 4
+	clients := make([]*redis.Client, readers)
+	for i := range clients {
+		clients[i] = srv.NewClientWithOption(&redis.Options{MaxRetries: -1})
+		defer func() { require.NoError(t, clients[i].Close()) }()
+	}
+
+	for round := 0; round < 4; round++ {
+		results := make(chan *redis.XStreamSliceCmd, readers)
+		for _, client := range clients {
+			go func() {
+				results <- client.XRead(ctx, &redis.XReadArgs{
+					Streams: []string{"mystream", "$"},
+					Count:   1,
+					Block:   10 * time.Second,
+				})
+			}()
+		}
+		require.Eventually(t, func() bool {
+			return util.FindInfoEntry(rdb, "blocked_clients") == strconv.Itoa(readers)
+		}, 5*time.Second, 10*time.Millisecond)
+
+		pipe := rdb.TxPipeline()
+		value := strconv.Itoa(round)
+		added := pipe.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", Values: []string{"field", value}})
+		for i := 0; i < 64; i++ {
+			pipe.ZAdd(ctx, "myzset", redis.Z{Score: float64(i), Member: fmt.Sprintf("member-%d-%d", round, i)})
+		}
+		_, err := pipe.Exec(ctx)
+		require.NoError(t, err)
+		id, err := added.Result()
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool { return len(results) == readers }, 5*time.Second, 10*time.Millisecond)
+		for i := 0; i < readers; i++ {
+			streams, err := (<-results).Result()
+			require.NoError(t, err)
+			require.Equal(t, []redis.XStream{{
+				Stream:   "mystream",
+				Messages: []redis.XMessage{{ID: id, Values: map[string]interface{}{"field": value}}},
+			}}, streams)
+		}
+	}
+	require.NoError(t, rdb.Set(ctx, "after", "ok", 0).Err())
+}
+
+func TestBlockingXReadGroupWokenByTransaction(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+	require.NoError(t, rdb.XGroupCreateMkStream(ctx, "mystream", "mygroup", "0").Err())
+
+	const readers = 4
+	const rounds = 4
+	clients := make([]*redis.Client, readers)
+	consumerPending := make(map[string]int64, readers)
+	for i := range clients {
+		clients[i] = srv.NewClientWithOption(&redis.Options{MaxRetries: -1})
+		defer func() { require.NoError(t, clients[i].Close()) }()
+		consumerPending[fmt.Sprintf("consumer-%d", i)] = rounds
+	}
+
+	type readResult struct {
+		consumer string
+		cmd      *redis.XStreamSliceCmd
+	}
+	expected := make([]redis.XMessage, 0, readers*rounds)
+	owners := make(map[string]string, readers*rounds)
+	for round := 0; round < rounds; round++ {
+		results := make(chan readResult, readers)
+		for i, client := range clients {
+			go func() {
+				consumer := fmt.Sprintf("consumer-%d", i)
+				results <- readResult{consumer: consumer, cmd: client.XReadGroup(ctx, &redis.XReadGroupArgs{
+					Group:    "mygroup",
+					Consumer: consumer,
+					Streams:  []string{"mystream", ">"},
+					Count:    1,
+					Block:    10 * time.Second,
+				})}
+			}()
+		}
+		require.Eventually(t, func() bool {
+			return util.FindInfoEntry(rdb, "blocked_clients") == strconv.Itoa(readers)
+		}, 5*time.Second, 10*time.Millisecond)
+
+		pipe := rdb.TxPipeline()
+		for i := 0; i < readers; i++ {
+			id := fmt.Sprintf("%d-0", round*readers+i+1)
+			value := strconv.Itoa(round*readers + i)
+			pipe.XAdd(ctx, &redis.XAddArgs{Stream: "mystream", ID: id, Values: []string{"field", value}})
+			expected = append(expected, redis.XMessage{ID: id, Values: map[string]interface{}{"field": value}})
+		}
+		for i := 0; i < 64; i++ {
+			pipe.ZAdd(ctx, "myzset", redis.Z{Score: float64(i), Member: fmt.Sprintf("member-%d-%d", round, i)})
+		}
+		_, err := pipe.Exec(ctx)
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool { return len(results) == readers }, 5*time.Second, 10*time.Millisecond)
+		messages := make([]redis.XMessage, 0, readers)
+		for i := 0; i < readers; i++ {
+			result := <-results
+			streams, err := result.cmd.Result()
+			require.NoError(t, err)
+			require.Len(t, streams, 1)
+			require.Equal(t, "mystream", streams[0].Stream)
+			require.Len(t, streams[0].Messages, 1)
+			message := streams[0].Messages[0]
+			require.NotContains(t, owners, message.ID, "a message must only be assigned once")
+			owners[message.ID] = result.consumer
+			messages = append(messages, message)
+		}
+		require.ElementsMatch(t, expected[round*readers:], messages)
+	}
+
+	pending, err := rdb.XPending(ctx, "mystream", "mygroup").Result()
+	require.NoError(t, err)
+	require.Equal(t, &redis.XPending{
+		Count:     readers * rounds,
+		Lower:     expected[0].ID,
+		Higher:    expected[len(expected)-1].ID,
+		Consumers: consumerPending,
+	}, pending)
+	entries, err := rdb.XPendingExt(ctx, &redis.XPendingExtArgs{
+		Stream: "mystream",
+		Group:  "mygroup",
+		Start:  "-",
+		End:    "+",
+		Count:  readers*rounds + 1,
+	}).Result()
+	require.NoError(t, err)
+	require.Len(t, entries, len(expected))
+	for i, entry := range entries {
+		require.Equal(t, expected[i].ID, entry.ID)
+		require.Equal(t, owners[entry.ID], entry.Consumer)
+		require.EqualValues(t, 1, entry.RetryCount)
+	}
+
+	groups, err := rdb.XInfoGroups(ctx, "mystream").Result()
+	require.NoError(t, err)
+	require.Len(t, groups, 1)
+	require.Equal(t, "mygroup", groups[0].Name)
+	require.EqualValues(t, readers, groups[0].Consumers)
+	require.EqualValues(t, readers*rounds, groups[0].Pending)
+	require.Equal(t, expected[len(expected)-1].ID, groups[0].LastDeliveredID)
+	consumers, err := rdb.XInfoConsumers(ctx, "mystream", "mygroup").Result()
+	require.NoError(t, err)
+	require.Len(t, consumers, readers)
+	for _, consumer := range consumers {
+		require.Contains(t, consumerPending, consumer.Name)
+		require.Equal(t, consumerPending[consumer.Name], consumer.Pending)
+	}
+	require.NoError(t, rdb.Set(ctx, "after", "ok", 0).Err())
+}
+
+// TestPotentialDataRaceInBlockingStreamRead checks that the wake-up callback of a
+// blocked XREAD/XREADGROUP doesn't race with a concurrent transaction: the XADD
+// inside MULTI/EXEC wakes the reader while the EXEC still holds the storage in
+// transaction mode, the same shape as TestPotentialDataRaceInBlockingCommand.
+//
+// For more information, please refer to: https://github.com/apache/kvrocks/issues/2900
+func TestPotentialDataRaceInBlockingStreamRead(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx, cancelFn := context.WithCancel(context.Background())
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	streamKey := "mystream"
+	require.NoError(t, rdb.Del(ctx, streamKey).Err())
+	require.NoError(t, rdb.XGroupCreateMkStream(ctx, streamKey, "mygroup", "$").Err())
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for {
+				err := rdb.XRead(ctx, &redis.XReadArgs{
+					Streams: []string{streamKey, "$"},
+					Count:   10,
+					Block:   3500 * time.Millisecond,
+				}).Err()
+				if errors.Is(err, redis.Nil) {
+					continue
+				} else if errors.Is(err, context.Canceled) {
+					return
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		}()
+		go func(consumer string) {
+			defer wg.Done()
+			for {
+				err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+					Group:    "mygroup",
+					Consumer: consumer,
+					Streams:  []string{streamKey, ">"},
+					Count:    10,
+					Block:    3500 * time.Millisecond,
+				}).Err()
+				if errors.Is(err, redis.Nil) {
+					continue
+				} else if errors.Is(err, context.Canceled) {
+					return
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		}(fmt.Sprintf("consumer-%d", i))
+	}
+
+	for i := 0; i < 64; i++ {
+		pipe := rdb.TxPipeline()
+		pipe.XAdd(ctx, &redis.XAddArgs{Stream: streamKey, Values: []string{"field", "value"}})
+		for j := 0; j < 64; j++ {
+			pipe.ZAdd(ctx, "myzset", redis.Z{Score: float64(j), Member: fmt.Sprintf("member-%d-%d", i, j)})
+		}
+		_, err := pipe.Exec(ctx)
+		require.NoError(t, err)
+		time.Sleep(time.Millisecond * 100)
+	}
+	// The server must still accept writes after the transactions.
+	require.NoError(t, rdb.Set(ctx, "after", "ok", 0).Err())
+
+	cancelFn()
+	wg.Wait()
 }

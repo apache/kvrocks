@@ -44,6 +44,25 @@ TEST(InternalKey, EncodeAndDecode) {
   EXPECT_EQ(ikey, ikey1);
 }
 
+TEST(InternalKey, EqualityAcrossNamespaces) {
+  Slice key = "test-key";
+  Slice sub_key = "test-sub-key";
+  uint64_t version = 42;
+
+  std::string ns_key_a = ComposeNamespaceKey("ns_a", key, false);
+  std::string ns_key_b = ComposeNamespaceKey("ns_b", key, false);
+
+  InternalKey a(ns_key_a, sub_key, version, false);
+  InternalKey b(ns_key_b, sub_key, version, false);
+
+  // Same key/sub_key/version but different namespace must not be equal
+  EXPECT_NE(a, b);
+
+  // Same namespace should still be equal
+  InternalKey a2(ns_key_a, sub_key, version, false);
+  EXPECT_EQ(a, a2);
+}
+
 TEST(Metadata, EncodeAndDecode) {
   std::string string_bytes;
   Metadata string_md(kRedisString);
@@ -81,7 +100,7 @@ TEST(HashMetadata, DecodeLegacyMetadataWithoutExtensions) {
   EXPECT_EQ(decoded.version, legacy_md.version);
   EXPECT_EQ(decoded.size, legacy_md.size);
   EXPECT_EQ(decoded.mode, HashSubkeyEncodingMode::kLegacy);
-  EXPECT_EQ(decoded.expsz, 0);
+  EXPECT_EQ(decoded.persist, 0);
   EXPECT_EQ(decoded.lower, 0);
   EXPECT_EQ(decoded.upper, 0);
 }
@@ -91,7 +110,7 @@ TEST(HashMetadata, EncodeAndDecodeWithExtensions) {
   metadata.expire = 123000;
   metadata.version = 9;
   metadata.size = 11;
-  metadata.expsz = 3;
+  metadata.persist = 8;
   metadata.lower = 1000;
   metadata.upper = 2000;
 
@@ -104,7 +123,7 @@ TEST(HashMetadata, EncodeAndDecodeWithExtensions) {
   EXPECT_EQ(decoded.version, metadata.version);
   EXPECT_EQ(decoded.size, metadata.size);
   EXPECT_EQ(decoded.mode, HashSubkeyEncodingMode::kFieldExpiration);
-  EXPECT_EQ(decoded.expsz, metadata.expsz);
+  EXPECT_EQ(decoded.persist, metadata.persist);
   EXPECT_EQ(decoded.lower, metadata.lower);
   EXPECT_EQ(decoded.upper, metadata.upper);
 }

@@ -21,11 +21,13 @@ package geo
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand"
 	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,10 +40,9 @@ func geoDegrad(deg float64) float64 {
 	return deg * math.Atan(1) * 8 / 360
 }
 
-func geoRandomPointWithSeed(seed int64) (float64, float64) {
-	r := rand.New(rand.NewSource(seed))
-	lon := (-180 + r.Float64()*360)
-	lat := (-70 + r.Float64()*140)
+func geoRandomPoint(r *rand.Rand) (float64, float64) {
+	lon := -180 + r.Float64()*360
+	lat := -70 + r.Float64()*140
 	return lon, lat
 }
 
@@ -143,48 +144,45 @@ func TestGeo(t *testing.T) {
 		}
 	})
 
-	for i, configs := range configsMatrix {
+	for i := range configsMatrix {
 		t.Run("TestGeoAddAndGeoRange", func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			rdb := geoAddAndGeoRangeClients[i]
 			for attempt := 0; attempt < 30; attempt++ {
-				var debuginfo string
 				var seed int64
 				if attempt < len(regressionVectors) {
 					seed = regressionVectors[attempt].seed
 				} else {
 					seed = time.Now().UnixNano()
 				}
-				debuginfo += "rand seed is " + strconv.FormatInt(seed, 10)
 
 				require.NoError(t, rdb.Del(ctx, "mypoints").Err())
+				r := rand.New(rand.NewSource(seed))
 				var radiusKm int64
-				if util.RandomIntWithSeed(10, seed) == 0 {
-					radiusKm = util.RandomIntWithSeed(50000, seed) + 10
+				if r.Int63n(10) == 0 {
+					radiusKm = r.Int63n(50000) + 10
 				} else {
-					radiusKm = util.RandomIntWithSeed(200, seed) + 10
+					radiusKm = r.Int63n(200) + 10
 				}
 				if attempt < len(regressionVectors) {
 					radiusKm = regressionVectors[attempt].km
 				}
 				radiusM := radiusKm * 1000
-				searchLon, searchLat := geoRandomPointWithSeed(seed)
+				searchLon, searchLat := geoRandomPoint(r)
 				if attempt < len(regressionVectors) {
 					searchLon = regressionVectors[attempt].lon
 					searchLat = regressionVectors[attempt].lat
 				}
-				debuginfo += "Search area: " + strconv.FormatFloat(searchLon, 'f', 10, 64) + "," + strconv.FormatFloat(searchLat, 'f', 10, 64) + " " + strconv.FormatInt(radiusKm, 10) + " km"
 				var result []string
-				var argvs []*redis.GeoLocation
+				argvs := make([]*redis.GeoLocation, 0, 20000)
 				for j := 0; j < 20000; j++ {
-					lon, lat := geoRandomPointWithSeed(seed)
+					lon, lat := geoRandomPoint(r)
 					argvs = append(argvs, &redis.GeoLocation{Longitude: lon, Latitude: lat, Name: "place:" + strconv.Itoa(j)})
 					distance := geoDistance(lon, lat, searchLon, searchLat)
 					if distance < float64(radiusM) {
 						result = append(result, "place:"+strconv.Itoa(j))
 					}
-					debuginfo += "place:" + strconv.FormatInt(int64(j), 10) + " " + strconv.FormatInt(int64(lon), 10) + " " + strconv.FormatInt(int64(lat), 10) + " " + strconv.FormatInt(int64(distance)/1000, 10) + " km"
 				}
 				require.NoError(t, rdb.GeoAdd(ctx, "mypoints", argvs...).Err())
 				cmd := rdb.GeoRadius(ctx, "mypoints", searchLon, searchLat, &redis.GeoRadiusQuery{Radius: float64(radiusKm), Unit: "km"})
@@ -216,11 +214,18 @@ func TestGeo(t *testing.T) {
 					}
 				}
 				if !equal {
+					var debuginfo strings.Builder
+					_, _ = fmt.Fprintf(&debuginfo, "rand seed is %d", seed)
+					_, _ = fmt.Fprintf(&debuginfo, "Search area: %.10f,%.10f %d km", searchLon, searchLat, radiusKm)
+					for j, loc := range argvs {
+						distance := geoDistance(loc.Longitude, loc.Latitude, searchLon, searchLat)
+						_, _ = fmt.Fprintf(&debuginfo, "place:%d %d %d %d km", j, int64(loc.Longitude), int64(loc.Latitude), int64(distance)/1000)
+					}
 					diff := compareLists(res, result)
 					t.Log("Redis: ", res)
 					t.Log("Gotest: ", result)
 					t.Log("Diff: ", diff)
-					t.Log("debuginfo: ", debuginfo)
+					t.Log("debuginfo: ", debuginfo.String())
 					vis := make(map[string]int)
 					for _, i := range result {
 						vis[i] += 1
@@ -244,16 +249,12 @@ func TestGeo(t *testing.T) {
 				}
 			}
 		})
-		testGeo(t, configs)
+		testGeo(t, geoAddAndGeoRangeClients[i])
 	}
 }
 
-var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
-	srv := util.StartServer(t, configs)
-	defer srv.Close()
+var testGeo = func(t *testing.T, rdb *redis.Client) {
 	ctx := context.Background()
-	rdb := srv.NewClient()
-	defer func() { require.NoError(t, rdb.Close()) }()
 	t.Run("GEOADD create", func(t *testing.T) {
 		require.EqualValues(t, 1, rdb.GeoAdd(ctx, "nyc", &redis.GeoLocation{Name: "lic market", Longitude: -73.9454966, Latitude: 40.747533}).Val())
 	})
@@ -285,6 +286,16 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 
 	t.Run("GEORADIUS with COUNT", func(t *testing.T) {
 		require.EqualValues(t, []redis.GeoLocation([]redis.GeoLocation{{Name: "central park n/q/r", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "4545", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "union square", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}}), rdb.GeoRadius(ctx, "nyc", -73.9798091, 40.7598464, &redis.GeoRadiusQuery{Radius: 10, Unit: "km", Sort: "asc", Count: 3}).Val())
+	})
+
+	t.Run("GEORADIUS with COUNT greater than matches", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "count_points").Err())
+		require.EqualValues(t, 3, rdb.GeoAdd(ctx, "count_points",
+			&redis.GeoLocation{Name: "central park n/q/r", Longitude: -73.9733487, Latitude: 40.7648057},
+			&redis.GeoLocation{Name: "union square", Longitude: -73.9903085, Latitude: 40.7362513},
+			&redis.GeoLocation{Name: "4545", Longitude: -73.9564142, Latitude: 40.7480973}).Val())
+
+		require.EqualValues(t, []redis.GeoLocation([]redis.GeoLocation{{Name: "central park n/q/r", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "4545", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "union square", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}}), rdb.GeoRadius(ctx, "count_points", -73.9798091, 40.7598464, &redis.GeoRadiusQuery{Radius: 3, Unit: "km", Sort: "asc", Count: 10}).Val())
 	})
 
 	t.Run("GEORADIUS HUGE, (redis issue #2767)", func(t *testing.T) {
@@ -329,6 +340,18 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, []redis.GeoLocation([]redis.GeoLocation{{Name: "wtc one", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "union square", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "central park n/q/r", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "4545", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "lic market", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}}), rdb.GeoRadiusByMember(ctx, "nyc", "wtc one", &redis.GeoRadiusQuery{Radius: 7, Unit: "km"}).Val())
 	})
 
+	t.Run("GEORADIUSBYMEMBER with COUNT greater than matches", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "count_member_points").Err())
+		require.EqualValues(t, 5, rdb.GeoAdd(ctx, "count_member_points",
+			&redis.GeoLocation{Name: "wtc one", Longitude: -74.0131604, Latitude: 40.7126674},
+			&redis.GeoLocation{Name: "union square", Longitude: -73.9903085, Latitude: 40.7362513},
+			&redis.GeoLocation{Name: "central park n/q/r", Longitude: -73.9733487, Latitude: 40.7648057},
+			&redis.GeoLocation{Name: "4545", Longitude: -73.9564142, Latitude: 40.7480973},
+			&redis.GeoLocation{Name: "lic market", Longitude: -73.9454966, Latitude: 40.747533}).Val())
+
+		require.EqualValues(t, []redis.GeoLocation([]redis.GeoLocation{{Name: "wtc one", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "union square", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "4545", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "central park n/q/r", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}, {Name: "lic market", Longitude: 0, Latitude: 0, Dist: 0, GeoHash: 0}}), rdb.GeoRadiusByMember(ctx, "count_member_points", "wtc one", &redis.GeoRadiusQuery{Radius: 7, Unit: "km", Count: 10}).Val())
+	})
+
 	t.Run("GEORADIUSBYMEMBER store option", func(t *testing.T) {
 		require.NoError(t, rdb.Do(ctx, "DEL", "src", "dst").Err())
 
@@ -336,6 +359,25 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, 2, rdb.Do(ctx, "GEORADIUSBYMEMBER", "src", "Shenzhen", "5000", "km", "store", "dst").Val())
 		require.EqualValues(t, []interface{}([]interface{}{"Shenzhen", "Guangzhou"}), rdb.Do(ctx, "GEORADIUSBYMEMBER", "src", "Shenzhen", "5000", "km").Val())
 		require.EqualValues(t, []interface{}([]interface{}{"Shenzhen", "Guangzhou"}), rdb.Do(ctx, "ZRANGE", "dst", 0, -1).Val())
+	})
+
+	t.Run("GEORADIUSBYMEMBER STORE with COUNT should return stored item count", func(t *testing.T) {
+		require.NoError(t, rdb.Do(ctx, "DEL", "points", "points2").Err())
+		require.NoError(t, rdb.GeoAdd(ctx, "points",
+			&redis.GeoLocation{Name: "Washington", Longitude: -77.0369, Latitude: 38.9072},
+			&redis.GeoLocation{Name: "Baltimore", Longitude: -76.6121893, Latitude: 39.2903848},
+			&redis.GeoLocation{Name: "New York", Longitude: -74.0059413, Latitude: 40.7127837},
+			&redis.GeoLocation{Name: "Philadelphia", Longitude: -75.16521960, Latitude: 39.95258288}).Err())
+
+		require.EqualValues(t, 1, rdb.GeoRadiusByMemberStore(ctx, "points", "Washington", &redis.GeoRadiusQuery{
+			Radius: 200,
+			Unit:   "km",
+			Sort:   "ASC",
+			Count:  1,
+			Store:  "points2",
+		}).Val())
+		require.EqualValues(t, 1, rdb.ZCard(ctx, "points2").Val())
+		require.EqualValues(t, []string{"Washington"}, rdb.ZRange(ctx, "points2", 0, -1).Val())
 	})
 
 	t.Run("GEOHASH errors", func(t *testing.T) {
@@ -448,6 +490,10 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.NoError(t, rdb.Do(ctx, "geoadd", "dst", "20", "20", "Guangzhou").Err())
 		require.EqualValues(t, 0, rdb.Do(ctx, "GEOSEARCHSTORE", "dst", "src", "FROMLONLAT", 15, 37, "BYBOX", 88, 88, "m").Val())
 		require.EqualValues(t, 0, rdb.Exists(ctx, "dst").Val())
+
+		// FROMLONLAT the search result set is empty and dst key does not exist.
+		require.NoError(t, rdb.Do(ctx, "GEOSEARCHSTORE", "dst", "src", "FROMLONLAT", 15, 37, "BYBOX", 88, 88, "m").Err())
+		require.EqualValues(t, 0, rdb.Exists(ctx, "dst").Val())
 	})
 
 	t.Run("GEOSEARCHSTORE with BYRADIUS", func(t *testing.T) {
@@ -459,6 +505,31 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 			&redis.GeoLocation{Name: "Philadelphia", Longitude: -75.16521960, Latitude: 39.95258288}).Err())
 		require.EqualValues(t, 2,
 			rdb.GeoSearchStore(ctx, "points", "points2", &redis.GeoSearchStoreQuery{GeoSearchQuery: redis.GeoSearchQuery{BoxWidth: 200, BoxHeight: 200, BoxUnit: "km", Longitude: -77.0368707, Latitude: 38.9071923, Sort: "DESC"}, StoreDist: false}).Val())
+	})
+
+	t.Run("GEOSEARCHSTORE with COUNT should return stored item count", func(t *testing.T) {
+		require.NoError(t, rdb.Do(ctx, "DEL", "points", "points2").Err())
+		require.NoError(t, rdb.GeoAdd(ctx, "points",
+			&redis.GeoLocation{Name: "Washington", Longitude: -77.0369, Latitude: 38.9072},
+			&redis.GeoLocation{Name: "Baltimore", Longitude: -76.6121893, Latitude: 39.2903848},
+			&redis.GeoLocation{Name: "New York", Longitude: -74.0059413, Latitude: 40.7127837},
+			&redis.GeoLocation{Name: "Philadelphia", Longitude: -75.16521960, Latitude: 39.95258288}).Err())
+
+		require.EqualValues(t, 1,
+			rdb.GeoSearchStore(ctx, "points", "points2", &redis.GeoSearchStoreQuery{
+				GeoSearchQuery: redis.GeoSearchQuery{
+					BoxWidth:  200,
+					BoxHeight: 200,
+					BoxUnit:   "km",
+					Longitude: -77.0368707,
+					Latitude:  38.9071923,
+					Sort:      "DESC",
+					Count:     1,
+				},
+				StoreDist: false,
+			}).Val())
+		require.EqualValues(t, 1, rdb.ZCard(ctx, "points2").Val())
+		require.EqualValues(t, []string{"Baltimore"}, rdb.ZRange(ctx, "points2", 0, -1).Val())
 	})
 
 	t.Run("GEOSEARCHSTORE will overwrite the dst key", func(t *testing.T) {
@@ -571,6 +642,25 @@ var testGeo = func(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.NoError(t, rdb.GeoAdd(ctx, "points", &redis.GeoLocation{Name: "Palermo", Longitude: 13.361389, Latitude: 38.115556}, &redis.GeoLocation{Name: "Catania", Longitude: 15.087269, Latitude: 37.502669}).Err())
 		rdb.GeoRadiusStore(ctx, "points", 13.361389, 38.115556, &redis.GeoRadiusQuery{Radius: 500, Unit: "km", Store: "points2"})
 		require.EqualValues(t, rdb.ZRange(ctx, "points", 0, -1).Val(), rdb.ZRange(ctx, "points2", 0, -1).Val())
+	})
+
+	t.Run("GEORADIUS STORE with COUNT should return stored item count", func(t *testing.T) {
+		require.NoError(t, rdb.Do(ctx, "DEL", "points", "points2").Err())
+		require.NoError(t, rdb.GeoAdd(ctx, "points",
+			&redis.GeoLocation{Name: "Washington", Longitude: -77.0369, Latitude: 38.9072},
+			&redis.GeoLocation{Name: "Baltimore", Longitude: -76.6121893, Latitude: 39.2903848},
+			&redis.GeoLocation{Name: "New York", Longitude: -74.0059413, Latitude: 40.7127837},
+			&redis.GeoLocation{Name: "Philadelphia", Longitude: -75.16521960, Latitude: 39.95258288}).Err())
+
+		require.EqualValues(t, 1, rdb.GeoRadiusStore(ctx, "points", -77.0368707, 38.9071923, &redis.GeoRadiusQuery{
+			Radius: 200,
+			Unit:   "km",
+			Sort:   "ASC",
+			Count:  1,
+			Store:  "points2",
+		}).Val())
+		require.EqualValues(t, 1, rdb.ZCard(ctx, "points2").Val())
+		require.EqualValues(t, []string{"Washington"}, rdb.ZRange(ctx, "points2", 0, -1).Val())
 	})
 
 	t.Run("GEORADIUS DESC with equal distances should not crash", func(t *testing.T) {

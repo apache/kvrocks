@@ -20,8 +20,8 @@ include_guard()
 include(cmake/utils.cmake)
 
 FetchContent_DeclareGitHubWithMirror(tbb
-  uxlfoundation/oneTBB v2023.2.0
-  MD5=97109d6600285bd390dae87a684e961f
+  uxlfoundation/oneTBB v2023.3.0
+  MD5=96c5f7efc281b4a44880811a97d8f690
 )
 
 FetchContent_MakeAvailableWithArgs(tbb

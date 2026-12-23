@@ -626,6 +626,12 @@ void Config::initFieldCallback() {
              srv->AdjustOpenFilesLimit();
              return Status::OK();
            }},
+          {"maxclients-reserved",
+           [this](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
+             // Server reads it from the accept path, which doesn't take the works lock.
+             if (srv) srv->SetMaxClientsReserved(maxclients_reserved);
+             return Status::OK();
+           }},
           {"priority-subnets",
            [this]([[maybe_unused]] Server *srv, [[maybe_unused]] const std::string &k, const std::string &v) -> Status {
              auto subnets = util::ParseSubnetList(v);

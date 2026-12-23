@@ -352,36 +352,8 @@ Status Worker::AddConnection(redis::Connection *c, bool is_new_connection) {
     return {Status::NotOK, "connection was exists"};
   }
 
-  // Admission control, the same as Valkey's:
-  // 1. Total clients can never exceed maxclients.
-  // 2. If maxclients-reserved > 0 and priority-subnets is set, normal clients are
-  //    capped at max(0, maxclients - maxclients-reserved).
-  // 3. Priority clients can use connections up to maxclients.
-  const auto *config = srv->GetConfig();
-  int max_clients = config->maxclients;
-  int max_reserved = config->maxclients_reserved;
-  bool is_priority = c->IsPriority();
-  int total_clients = srv->IncrClientNum();
-  if (is_priority) srv->IncrPriorityClientNum();
-  auto rollback = [this, is_priority, is_new_connection] {
-    srv->DecrClientNum();
-    if (is_priority) srv->DecrPriorityClientNum();
-    // Like Valkey, count refused new connections only, not failed migrations between workers.
-    if (is_new_connection) srv->IncrRejectedConnNum(is_priority);
-  };
-
-  if (total_clients >= max_clients) {
-    rollback();
-    return {Status::NotOK, "max number of clients reached"};
-  }
-  if (is_new_connection && !is_priority && max_reserved > 0 && !config->GetPrioritySubnets()->empty()) {
-    int normal_limit = std::max(0, max_clients - max_reserved);
-    int normal_clients = std::max(0, total_clients - srv->GetPriorityClientNum());
-    if (normal_clients >= normal_limit) {
-      rollback();
-      return {Status::NotOK, "max number of clients reached"};
-    }
-  }
+  auto s = srv->AdmitClient(c->IsPriority(), is_new_connection);
+  if (!s.IsOK()) return s;
 
   conns_.emplace(c->GetFD(), c);
   uint64_t id = srv->GetClientID();
@@ -398,16 +370,14 @@ redis::Connection *Worker::removeConnection(int fd) {
   if (iter != conns_.end()) {
     conn = iter->second;
     conns_.erase(iter);
-    srv->DecrClientNum();
-    if (conn->IsPriority()) srv->DecrPriorityClientNum();
+    srv->ReleaseClient(conn->IsPriority());
   }
 
   iter = monitor_conns_.find(fd);
   if (iter != monitor_conns_.end()) {
     conn = iter->second;
     monitor_conns_.erase(iter);
-    srv->DecrClientNum();
-    if (conn->IsPriority()) srv->DecrPriorityClientNum();
+    srv->ReleaseClient(conn->IsPriority());
     srv->DecrMonitorClientNum();
   }
 
@@ -486,18 +456,16 @@ void Worker::FreeConnectionByID(int fd, uint64_t id) {
     if (rate_limit_group_ != nullptr) {
       bufferevent_remove_from_rate_limit_group(iter->second->GetBufferEvent());
     }
-    if (iter->second->IsPriority()) srv->DecrPriorityClientNum();
+    srv->ReleaseClient(iter->second->IsPriority());
     delete iter->second;
     conns_.erase(iter);
-    srv->DecrClientNum();
   }
 
   iter = monitor_conns_.find(fd);
   if (iter != monitor_conns_.end() && iter->second->GetID() == id) {
-    if (iter->second->IsPriority()) srv->DecrPriorityClientNum();
+    srv->ReleaseClient(iter->second->IsPriority());
     delete iter->second;
     monitor_conns_.erase(iter);
-    srv->DecrClientNum();
     srv->DecrMonitorClientNum();
   }
 }

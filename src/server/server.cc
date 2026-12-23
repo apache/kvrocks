@@ -65,6 +65,7 @@ Server::Server(engine::Storage *storage, Config *config)
       index_mgr(&indexer, storage),
       start_time_secs_(util::GetTimeStamp()),
       config_(config),
+      maxclients_reserved_(config->maxclients_reserved),
       namespace_(storage) {
   // init commands stats here to prevent concurrent insert, and cause core
   auto commands = redis::CommandTable::GetOriginal();
@@ -857,21 +858,23 @@ rocksdb::SequenceNumber Server::LargestTargetSeqToWakeup(rocksdb::SequenceNumber
 
 void Server::updateCachedTime() { unix_time_secs.store(util::GetTimeStamp()); }
 
-int Server::IncrClientNum() {
+Status Server::AdmitClient(bool is_priority, bool is_new_connection) {
+  ClientAdmission::Limits limits;
+  limits.max_clients = config_->maxclients;
+  limits.max_reserved = maxclients_reserved_.load(std::memory_order_relaxed);
+  limits.has_priority_subnets = limits.max_reserved > 0 && !config_->GetPrioritySubnets()->empty();
   total_clients_.fetch_add(1, std::memory_order_relaxed);
-  return connected_clients_.fetch_add(1, std::memory_order_relaxed);
+  if (client_admission_.Admit(is_priority, is_new_connection, limits)) return Status::OK();
+
+  // Like Valkey, count refused new connections only, not failed migrations between workers.
+  if (is_new_connection) {
+    rejected_conns_.fetch_add(1, std::memory_order_relaxed);
+    if (is_priority) rejected_priority_conns_.fetch_add(1, std::memory_order_relaxed);
+  }
+  return {Status::NotOK, "max number of clients reached"};
 }
 
-int Server::DecrClientNum() { return connected_clients_.fetch_sub(1, std::memory_order_relaxed); }
-
-int Server::IncrPriorityClientNum() { return priority_clients_.fetch_add(1, std::memory_order_relaxed); }
-
-int Server::DecrPriorityClientNum() { return priority_clients_.fetch_sub(1, std::memory_order_relaxed); }
-
-void Server::IncrRejectedConnNum(bool is_priority) {
-  rejected_conns_.fetch_add(1, std::memory_order_relaxed);
-  if (is_priority) rejected_priority_conns_.fetch_add(1, std::memory_order_relaxed);
-}
+void Server::ReleaseClient(bool is_priority) { client_admission_.Release(is_priority); }
 
 int Server::IncrMonitorClientNum() { return monitor_clients_.fetch_add(1, std::memory_order_relaxed); }
 
@@ -1263,8 +1266,8 @@ Server::InfoEntries Server::GetServerInfo() {
 Server::InfoEntries Server::GetClientsInfo() {
   InfoEntries entries;
   entries.emplace_back("maxclients", config_->maxclients);
-  entries.emplace_back("connected_clients", connected_clients_.load());
-  entries.emplace_back("connected_priority_clients", priority_clients_.load());
+  entries.emplace_back("connected_clients", client_admission_.Total());
+  entries.emplace_back("connected_priority_clients", client_admission_.Priority());
   entries.emplace_back("monitor_clients", monitor_clients_.load());
   entries.emplace_back("blocked_clients", blocked_clients_.load());
   return entries;

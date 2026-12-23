@@ -76,7 +76,7 @@ func TestCopyString(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.Set(ctx, "a", "hello", 0).Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, "hello", rdb.Get(ctx, "a").Val())
 
 		// copy * 3
@@ -111,7 +111,7 @@ func TestCopyString(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.Set(ctx, "a", "hello", 0).Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, "hello", rdb.Get(ctx, "a").Val())
 	})
 
@@ -171,7 +171,7 @@ func TestCopyJSON(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.Do(ctx, setCmd, "a", "$", jsonA).Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, jsonA, rdb.Do(ctx, getCmd, "a").Val())
 
 		// copy * 3
@@ -206,7 +206,7 @@ func TestCopyJSON(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.Do(ctx, setCmd, "a", "$", jsonA).Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, jsonA, rdb.Do(ctx, getCmd, "a").Val())
 	})
 
@@ -268,7 +268,7 @@ func TestCopyList(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.LPush(ctx, "a", "1", "2", "3").Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualListValues(t, "a1", []string{"3", "2", "1"})
 
 		// coopy * 3
@@ -303,7 +303,7 @@ func TestCopyList(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.LPush(ctx, "a", "1", "2", "3").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualListValues(t, "a", []string{"3", "2", "1"})
 	})
 
@@ -396,7 +396,7 @@ func TestCopyHash(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.HSet(ctx, "a", "a", "1", "b", "2", "c", "3").Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualListValues(t, "a1", map[string]string{
 			"a": "1",
 			"b": "2",
@@ -465,7 +465,7 @@ func TestCopyHash(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.HSet(ctx, "a", "a", "1", "b", "2", "c", "3").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualListValues(t, "a", map[string]string{
 			"a": "1",
 			"b": "2",
@@ -530,7 +530,7 @@ func TestCopySet(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.SAdd(ctx, "a", "1", "2", "3").Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualSetValues(t, "a1", []string{"1", "2", "3"})
 
 		// copy * 3
@@ -565,7 +565,7 @@ func TestCopySet(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.SAdd(ctx, "a", "1", "2", "3").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualSetValues(t, "a", []string{"1", "2", "3"})
 
 	})
@@ -665,7 +665,7 @@ func TestCopyZset(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.ZAdd(ctx, "a", zMember...).Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualZSetValues(t, "a1", map[string]int{
 			"a": 1,
 			"b": 2,
@@ -733,7 +733,7 @@ func TestCopyZset(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.ZAdd(ctx, "a", zMember...).Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualZSetValues(t, "a", map[string]int{
 			"a": 1,
 			"b": 2,
@@ -796,7 +796,7 @@ func TestCopyBitmap(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		SetBits(t, "a", bitSetA)
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualBitSetValues(t, "a", bitSetA)
 
 		// copy * 3
@@ -831,7 +831,7 @@ func TestCopyBitmap(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		SetBits(t, "a", bitSetA)
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualBitSetValues(t, "a", bitSetA)
 	})
 
@@ -883,7 +883,7 @@ func TestCopySint(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.Do(ctx, "SIADD", "a", 3, 4, 5, 123, 245).Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		EqualSIntValues(t, "a1", []int{3, 4, 5, 123, 245})
 
 		// copy * 3
@@ -918,7 +918,7 @@ func TestCopySint(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.Do(ctx, "SIADD", "a", 3, 4, 5, 123, 245).Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		EqualSIntValues(t, "a", []int{3, 4, 5, 123, 245})
 
 	})
@@ -968,7 +968,7 @@ func TestCopyBloom(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.Do(ctx, bfAdd, "a", "hello").Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, 1, rdb.Do(ctx, bfExists, "a", "hello").Val())
 
 		// copy * 3
@@ -1003,7 +1003,7 @@ func TestCopyBloom(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.Do(ctx, bfAdd, "a", "hello").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		require.EqualValues(t, 1, rdb.Do(ctx, bfExists, "a", "hello").Val())
 	})
 
@@ -1050,7 +1050,7 @@ func TestCopyStream(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a").Err())
 		require.NoError(t, rdb.Do(ctx, XADD, "a", "*", "a", "hello").Err())
-		require.NoError(t, rdb.Copy(ctx, "a", "a", 0, true).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
 		require.Contains(t, rdb.Do(ctx, XREAD, "STREAMS", "a", "0").String(), "hello")
 
 		// copy * 3
@@ -1085,7 +1085,7 @@ func TestCopyStream(t *testing.T) {
 		// key == newkey
 		require.NoError(t, rdb.Del(ctx, "a", "a1").Err())
 		require.NoError(t, rdb.Do(ctx, XADD, "a", "*", "a", "hello").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, "a", "a", 0, false).Val())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
 		require.Contains(t, rdb.Do(ctx, XREAD, "STREAMS", "a", "0").String(), "hello")
 	})
 
@@ -1108,8 +1108,23 @@ func TestCopyError(t *testing.T) {
 
 	t.Run("Copy from empty key", func(t *testing.T) {
 		require.NoError(t, rdb.Del(ctx, ".empty", "a").Err())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, ".empty", "a", 0, false).Val())
-		require.EqualValues(t, int64(0), rdb.Copy(ctx, ".empty", "a", 0, true).Val())
+		val, err := rdb.Copy(ctx, ".empty", "a", 0, false).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 0, val)
+		val, err = rdb.Copy(ctx, ".empty", "a", 0, true).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 0, val)
+	})
+
+	t.Run("Copy same key", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "a", "hello", 0).Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, false).Err(), ".*source and destination objects are the same.*")
+		util.ErrorRegexp(t, rdb.Copy(ctx, "a", "a", 0, true).Err(), ".*source and destination objects are the same.*")
+		require.EqualValues(t, "hello", rdb.Get(ctx, "a").Val())
+
+		// The same-key check takes precedence over the missing source key, same as Redis.
+		require.NoError(t, rdb.Del(ctx, "not-exist").Err())
+		util.ErrorRegexp(t, rdb.Copy(ctx, "not-exist", "not-exist", 0, false).Err(), ".*source and destination objects are the same.*")
 	})
 
 }

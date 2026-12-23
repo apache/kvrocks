@@ -612,6 +612,11 @@ void Config::initFieldCallback() {
              binds = std::move(args);
              return Status::OK();
            }},
+          {"health-worker-stall-threshold-ms",
+           [this](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
+             if (srv) srv->SetHealthStallThresholdMs(health_worker_stall_threshold_ms);
+             return Status::OK();
+           }},
           {"maxclients",
            [](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
              if (!srv) return Status::OK();

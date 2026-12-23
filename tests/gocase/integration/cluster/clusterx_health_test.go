@@ -116,6 +116,32 @@ func probeClusterHealth(srv *util.KvrocksServer) (string, error) {
 	return readBulkString(c)
 }
 
+// probeClusterHealthFastest sends CLUSTERX HEALTH on several new connections and
+// returns the first reply. DEBUG SLEEP holds the exclusive lock and blocks the event
+// loop of its worker. A new connection may land on that worker, in which case it can't
+// be served until DEBUG SLEEP finishes, so callers expect at least one probe to answer
+// quickly rather than all of them.
+func probeClusterHealthFastest(t *testing.T, srv *util.KvrocksServer) (time.Duration, clusterHealth) {
+	type result struct {
+		latency time.Duration
+		reply   string
+		err     error
+	}
+	const probes = 8
+	// Buffered, so probes stuck on the sleeping worker can finish in the background.
+	results := make(chan result, probes)
+	for i := 0; i < probes; i++ {
+		go func() {
+			probeStart := time.Now()
+			reply, err := probeClusterHealth(srv)
+			results <- result{time.Since(probeStart), reply, err}
+		}()
+	}
+	first := <-results
+	require.NoError(t, first.err)
+	return first.latency, parseClusterHealth(t, first.reply)
+}
+
 func clusterInfoEpoch(t *testing.T, ctx context.Context, rdb *redis.Client) int64 {
 	info, err := rdb.ClusterInfo(ctx).Result()
 	require.NoError(t, err)
@@ -174,36 +200,11 @@ func TestClusterXHealth(t *testing.T) {
 		go func() { sleepDone <- sleeper.Do(ctx, "DEBUG", "SLEEP", sleepSeconds).Err() }()
 		time.Sleep(200 * time.Millisecond)
 
-		// DEBUG SLEEP holds the exclusive lock and blocks the event loop of its worker.
-		// A new connection may land on that worker, in which case it can't be served
-		// until DEBUG SLEEP finishes, so probe from several connections and expect at
-		// least one of them to answer quickly.
-		probe := func() (time.Duration, clusterHealth) {
-			type result struct {
-				latency time.Duration
-				reply   string
-				err     error
-			}
-			const probes = 8
-			// Buffered, so probes stuck on the sleeping worker can finish in the background.
-			results := make(chan result, probes)
-			for i := 0; i < probes; i++ {
-				go func() {
-					probeStart := time.Now()
-					reply, err := probeClusterHealth(srv)
-					results <- result{time.Since(probeStart), reply, err}
-				}()
-			}
-			first := <-results
-			require.NoError(t, first.err)
-			return first.latency, parseClusterHealth(t, first.reply)
-		}
-
-		latency, _ := probe()
+		latency, _ := probeClusterHealthFastest(t, srv)
 		require.Less(t, latency, 500*time.Millisecond)
 
 		time.Sleep(time.Until(start.Add(1500 * time.Millisecond)))
-		latency, health := probe()
+		latency, health := probeClusterHealthFastest(t, srv)
 		require.Less(t, latency, 500*time.Millisecond)
 		require.GreaterOrEqual(t, health.values["workers_stalled"], int64(1))
 		require.Contains(t, []string{"degraded", "stalled"}, health.status)
@@ -216,6 +217,24 @@ func TestClusterXHealth(t *testing.T) {
 			return health.status == "ok" && health.values["workers_stalled"] == 0 &&
 				health.values["oldest_inflight_cmd_ms"] == 0
 		}, 5*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("uses the stall threshold set with CONFIG SET", func(t *testing.T) {
+		require.NoError(t, rdb.ConfigSet(ctx, "health-worker-stall-threshold-ms", "60000").Err())
+		defer func() { require.NoError(t, rdb.ConfigSet(ctx, "health-worker-stall-threshold-ms", "1000").Err()) }()
+
+		sleeper := srv.NewClient()
+		defer func() { require.NoError(t, sleeper.Close()) }()
+		start := time.Now()
+		sleepDone := make(chan error, 1)
+		go func() { sleepDone <- sleeper.Do(ctx, "DEBUG", "SLEEP", 2).Err() }()
+
+		time.Sleep(time.Until(start.Add(1500 * time.Millisecond)))
+		latency, health := probeClusterHealthFastest(t, srv)
+		require.Less(t, latency, 500*time.Millisecond)
+		require.GreaterOrEqual(t, health.values["max_worker_heartbeat_lag_ms"], int64(1000))
+		require.Zero(t, health.values["workers_stalled"])
+		require.NoError(t, <-sleepDone)
 	})
 
 	t.Run("is not held by CLIENT PAUSE WRITE", func(t *testing.T) {

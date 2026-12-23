@@ -65,6 +65,7 @@ Server::Server(engine::Storage *storage, Config *config)
       index_mgr(&indexer, storage),
       start_time_secs_(util::GetTimeStamp()),
       config_(config),
+      health_stall_threshold_ms_(config->health_worker_stall_threshold_ms),
       namespace_(storage) {
   // init commands stats here to prevent concurrent insert, and cause core
   auto commands = redis::CommandTable::GetOriginal();
@@ -2155,7 +2156,7 @@ ClusterHealth Server::GetClusterHealth() {
   }
 
   ClusterHealth health;
-  int64_t stall_threshold_ms = config_->health_worker_stall_threshold_ms;
+  int64_t stall_threshold_ms = health_stall_threshold_ms_.load(std::memory_order_relaxed);
   int64_t now_ms = WorkerHealth::NowMs();
   auto now = WorkerHealth::CmdClock::now();
   health.workers_total = static_cast<int>(workers.size());

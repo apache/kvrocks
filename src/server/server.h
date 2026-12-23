@@ -209,6 +209,7 @@ class Server {
   // Collects the node health for CLUSTERX HEALTH without taking the works
   // concurrency lock or accessing RocksDB.
   ClusterHealth GetClusterHealth();
+  void SetHealthStallThresholdMs(int value) { health_stall_threshold_ms_.store(value, std::memory_order_relaxed); }
 
   Status AddMaster(const std::string &host, uint32_t port, bool force_reconnect);
   Status RemoveMaster();
@@ -425,6 +426,9 @@ class Server {
   std::string master_host_;
   uint32_t master_port_ = 0;
   Config *config_ = nullptr;
+  // Published by the health-worker-stall-threshold-ms config callback; CLUSTERX HEALTH
+  // is lock-free, so it can't read the config field that CONFIG SET writes under the lock.
+  std::atomic<int> health_stall_threshold_ms_{0};
   std::string last_random_key_cursor_;
   std::mutex last_random_key_cursor_mu_;
 

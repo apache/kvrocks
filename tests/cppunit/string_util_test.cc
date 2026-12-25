@@ -23,11 +23,14 @@
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <limits>
 #include <list>
 #include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 TEST(StringUtil, ToLower) {
   std::map<std::string, std::string> cases{
@@ -360,4 +363,34 @@ TEST(StringUtil, StringJoin) {
   ASSERT_EQ(util::StringJoin(st, "; "), "a; b; c");
   ASSERT_EQ(util::StringJoin(st, func), "[a], [b], [c]");
   ASSERT_EQ(util::StringJoin(st, func, "; "), "[a]; [b]; [c]");
+}
+
+TEST(StringUtil, Float2String) {
+  std::vector<std::pair<double, std::string>> cases{
+      {0.1, "0.1"},
+      {1.1, "1.1"},
+      {0.1 + 0.2, "0.30000000000000004"},
+      {-2.675, "-2.675"},
+      {12345.678, "12345.678"},
+      {0.00001, "0.00001"},
+      {1.5e-7, "1.5e-7"},
+      {-1.5e-10, "-1.5e-10"},
+      {5e-324, "5e-324"},
+      {100, "100"},
+      {-3, "-3"},
+      {1e17, "100000000000000000"},
+      {123456789012345678.0, "123456789012345680"},
+      {1e19, "1e+19"},
+      {1e20, "1e+20"},
+      {2.5e25, "2.5e+25"},
+      {1.7976931348623157e308, "1.7976931348623157e+308"},
+      {0.0, "0"},
+      {-0.0, "-0"},
+      {std::numeric_limits<double>::infinity(), "inf"},
+      {-std::numeric_limits<double>::infinity(), "-inf"},
+      {std::numeric_limits<double>::quiet_NaN(), "nan"},
+  };
+  for (const auto &[input, expected] : cases) {
+    ASSERT_EQ(util::Float2String(input), expected) << "input: " << input;
+  }
 }

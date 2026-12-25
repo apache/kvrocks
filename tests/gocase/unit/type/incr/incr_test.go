@@ -146,6 +146,18 @@ func testIncr(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.EqualValues(t, 34359738368, rdb.IncrByFloat(ctx, "novar", 17179869184).Val())
 	})
 
+	t.Run("INCRBYFLOAT replies and stores the shortest decimal form", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "novar").Err())
+		require.Equal(t, "0.1", rdb.Do(ctx, "INCRBYFLOAT", "novar", "0.1").Val())
+		require.Equal(t, "0.1", rdb.Get(ctx, "novar").Val())
+		require.Equal(t, "1.1", rdb.Do(ctx, "INCRBYFLOAT", "novar", "1").Val())
+		require.Equal(t, "1.1", rdb.Get(ctx, "novar").Val())
+
+		require.NoError(t, rdb.Del(ctx, "nohash").Err())
+		require.Equal(t, "0.3", rdb.Do(ctx, "HINCRBYFLOAT", "nohash", "f", "0.3").Val())
+		require.Equal(t, "0.3", rdb.HGet(ctx, "nohash", "f").Val())
+	})
+
 	t.Run("INCRBYFLOAT over an expired key", func(t *testing.T) {
 		require.NoError(t, rdb.SetEx(ctx, "expired-foo", "10.24", 2*time.Second).Err())
 		time.Sleep(3 * time.Second)

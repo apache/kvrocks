@@ -479,6 +479,10 @@ class CommandCopy : public Commander {
   }
 
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
+    if (args_[1] == args_[2]) {
+      return {Status::RedisExecErr, "source and destination objects are the same"};
+    }
+
     redis::Database redis(srv->storage, conn->GetNamespace());
     Database::CopyResult res = Database::CopyResult::DONE;
     std::string ns_key = redis.AppendNamespacePrefix(args_[1]);
@@ -488,7 +492,8 @@ class CommandCopy : public Commander {
     if (!s.ok()) return {Status::RedisExecErr, s.ToString()};
     switch (res) {
       case Database::CopyResult::KEY_NOT_EXIST:
-        return {Status::RedisExecErr, "no such key"};
+        *output = redis::Integer(0);
+        break;
       case Database::CopyResult::DONE:
         *output = redis::Integer(1);
         break;

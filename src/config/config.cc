@@ -558,6 +558,11 @@ void Config::initFieldCallback() {
 
   std::map<std::string, CallbackFn> callbacks =
       {
+          {"requirepass",
+           [this]([[maybe_unused]] Server *srv, [[maybe_unused]] const std::string &k, const std::string &v) -> Status {
+             auth_required.store(!v.empty(), std::memory_order_relaxed);
+             return Status::OK();
+           }},
           {"workers",
            [](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
              if (!srv) return Status::OK();

@@ -179,6 +179,9 @@ struct Config {
   std::string db_name;
   std::string masterauth;
   std::string requirepass;
+  // Mirrors whether `requirepass` is set, so that the accept path does not read
+  // the string itself while another thread may be assigning it.
+  std::atomic<bool> auth_required = false;
   std::string master_host;
   std::string unixsocket;
   int unixsocketperm = 0777;

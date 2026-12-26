@@ -58,7 +58,10 @@ class Worker : EventCallbackBase<Worker>, EvconnlistenerBase<Worker> {
   void DetachConnection(redis::Connection *conn);
   void FreeConnection(redis::Connection *conn);
   void FreeConnectionByID(int fd, uint64_t id);
-  Status AddConnection(redis::Connection *c);
+  // `is_new_connection` is false when the connection is migrated from another
+  // worker. Migrated connections were already admitted, so only the maxclients
+  // limit is checked, not the normal-client cap of maxclients-reserved.
+  Status AddConnection(redis::Connection *c, bool is_new_connection = true);
   Status EnableWriteEvent(int fd);
   Status Reply(int fd, const std::string &reply);
   void UnpauseConnection(int fd, uint64_t id);

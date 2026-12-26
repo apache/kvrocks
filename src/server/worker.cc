@@ -32,6 +32,7 @@
 #include "fmt/ostream.h"
 #include "io_util.h"
 #include "logging.h"
+#include "net_util.h"
 #include "scope_exit.h"
 #include "thread_util.h"
 
@@ -179,6 +180,13 @@ void Worker::newTCPConnection(evconnlistener *listener, evutil_socket_t fd, [[ma
   conn->SetCB(bev);
   bufferevent_enable(bev, EV_READ);
 
+  // The peer address is needed before admission to classify priority clients.
+  if (auto s = util::GetPeerAddr(fd)) {
+    auto [ip, port] = std::move(*s);
+    conn->SetPriority(util::MatchIpSubnet(ip, *srv->GetConfig()->GetPrioritySubnets()));
+    conn->SetAddr(ip, port);
+  }
+
   s = AddConnection(conn);
   if (!s.IsOK()) {
     std::string err_msg = redis::Error({Status::NotOK, s.Msg()});
@@ -188,11 +196,6 @@ void Worker::newTCPConnection(evconnlistener *listener, evutil_socket_t fd, [[ma
     }
     conn->Close();
     return;
-  }
-
-  if (auto s = util::GetPeerAddr(fd)) {
-    auto [ip, port] = std::move(*s);
-    conn->SetAddr(ip, port);
   }
 
   if (rate_limit_group_) {
@@ -342,18 +345,15 @@ void Worker::Stop(uint32_t wait_seconds) {
   }
 }
 
-Status Worker::AddConnection(redis::Connection *c) {
+Status Worker::AddConnection(redis::Connection *c, bool is_new_connection) {
   std::unique_lock<std::mutex> lock(conns_mu_);
   auto iter = conns_.find(c->GetFD());
   if (iter != conns_.end()) {
     return {Status::NotOK, "connection was exists"};
   }
 
-  int max_clients = srv->GetConfig()->maxclients;
-  if (srv->IncrClientNum() >= max_clients) {
-    srv->DecrClientNum();
-    return {Status::NotOK, "max number of clients reached"};
-  }
+  auto s = srv->AdmitClient(c->IsPriority(), is_new_connection);
+  if (!s.IsOK()) return s;
 
   conns_.emplace(c->GetFD(), c);
   uint64_t id = srv->GetClientID();
@@ -370,14 +370,14 @@ redis::Connection *Worker::removeConnection(int fd) {
   if (iter != conns_.end()) {
     conn = iter->second;
     conns_.erase(iter);
-    srv->DecrClientNum();
+    srv->ReleaseClient(conn->IsPriority());
   }
 
   iter = monitor_conns_.find(fd);
   if (iter != monitor_conns_.end()) {
     conn = iter->second;
     monitor_conns_.erase(iter);
-    srv->DecrClientNum();
+    srv->ReleaseClient(conn->IsPriority());
     srv->DecrMonitorClientNum();
   }
 
@@ -411,7 +411,7 @@ void Worker::MigrateConnection(Worker *target, redis::Connection *conn) {
 
   // remove the connection from current worker
   DetachConnection(conn);
-  if (!target->AddConnection(conn).IsOK()) {
+  if (!target->AddConnection(conn, /*is_new_connection=*/false).IsOK()) {
     conn->Close();
     return;
   }
@@ -456,16 +456,16 @@ void Worker::FreeConnectionByID(int fd, uint64_t id) {
     if (rate_limit_group_ != nullptr) {
       bufferevent_remove_from_rate_limit_group(iter->second->GetBufferEvent());
     }
+    srv->ReleaseClient(iter->second->IsPriority());
     delete iter->second;
     conns_.erase(iter);
-    srv->DecrClientNum();
   }
 
   iter = monitor_conns_.find(fd);
   if (iter != monitor_conns_.end() && iter->second->GetID() == id) {
+    srv->ReleaseClient(iter->second->IsPriority());
     delete iter->second;
     monitor_conns_.erase(iter);
-    srv->DecrClientNum();
     srv->DecrMonitorClientNum();
   }
 }

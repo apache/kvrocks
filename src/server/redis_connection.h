@@ -171,6 +171,9 @@ class Connection : public EvbufCallbackBase<Connection> {
   uint64_t GetClientType() const;
   Server *GetServer() { return srv_; }
 
+  // Whether the peer matched priority-subnets when the connection was accepted.
+  bool IsPriority() const { return is_priority_; }
+  void SetPriority(bool is_priority) { is_priority_ = is_priority; }
   bool IsAdmin() const { return is_admin_; }
   void BecomeAdmin() { is_admin_ = true; }
   void BecomeUser() { is_admin_ = false; }
@@ -235,6 +238,7 @@ class Connection : public EvbufCallbackBase<Connection> {
   std::string addr_;
   int listening_port_ = 0;
   bool is_admin_ = false;
+  bool is_priority_ = false;
   bool need_free_bev_ = true;
   std::string last_cmd_;
   int64_t create_time_;

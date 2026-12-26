@@ -1998,3 +1998,248 @@ TEST_F(RedisCuckooFilterTest, AddNxRejectsInvalidMetadata) {
   EXPECT_TRUE(s.IsCorruption()) << s.ToString();
   EXPECT_FALSE(added);
 }
+
+TEST_F(RedisCuckooFilterTest, ScanDumpReturnsHeader) {
+  reserveAndVerify(key_, 100, 2, 20, 2);
+  bool added = false;
+  ASSERT_TRUE(cuckoo_->Add(*ctx_, key_, "scandump-header-item", &added).ok());
+  ASSERT_TRUE(added);
+
+  uint64_t next_iterator = 0;
+  std::string data;
+  bool has_data = false;
+  auto s = cuckoo_->ScanDump(*ctx_, key_, 0, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 1U);
+  ASSERT_EQ(data.size(), 40U);
+  EXPECT_EQ(data.substr(0, redis::kCuckooFilterDumpMagic.size()), redis::kCuckooFilterDumpMagic);
+  EXPECT_EQ(static_cast<uint8_t>(data[redis::kCuckooFilterDumpMagic.size()]), redis::kCuckooFilterDumpFormatVersion);
+  const auto *header = data.data() + redis::kCuckooFilterDumpPayloadHeaderSize;
+  EXPECT_EQ(DecodeFixed64(header), 1U);
+  EXPECT_EQ(DecodeFixed64(header + 8), 0U);
+  EXPECT_EQ(DecodeFixed16(header + 16), 1U);
+  EXPECT_EQ(static_cast<uint8_t>(header[18]), 2U);
+  EXPECT_EQ(DecodeFixed16(header + 19), 20U);
+  EXPECT_EQ(DecodeFixed16(header + 21), 2U);
+  EXPECT_EQ(DecodeFixed64(header + 23), 100U);
+  EXPECT_EQ(DecodeFixed32(header + 31), kCuckooFilterDefaultPageSize);
+  EXPECT_TRUE(has_data);
+}
+
+TEST_F(RedisCuckooFilterTest, ScanDumpEmptyFilterReturnsEmptyResult) {
+  reserveAndVerify(key_, 100, 2, 20, 2);
+  uint64_t next_iterator = 0;
+  std::string data;
+  bool has_data = false;
+  auto s = cuckoo_->ScanDump(*ctx_, key_, 0, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 0U);
+  EXPECT_TRUE(data.empty());
+  EXPECT_FALSE(has_data);
+}
+
+TEST_F(RedisCuckooFilterTest, ScanDumpReturnsHeaderAndInsertedData) {
+  reserveAndVerify(key_, 100, 2, 20, 1);
+  bool added = false;
+  auto s = cuckoo_->Add(*ctx_, key_, "scandump-item", &added);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(added);
+
+  uint64_t next_iterator = 0;
+  std::string header;
+  bool has_data = false;
+  s = cuckoo_->ScanDump(*ctx_, key_, 0, &next_iterator, &header, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(has_data);
+  EXPECT_EQ(next_iterator, 1);
+  EXPECT_EQ(header.size(), 40);
+  EXPECT_EQ(DecodeFixed32(header.data() + redis::kCuckooFilterDumpPayloadHeaderSize + 31),
+            kCuckooFilterDefaultPageSize);
+
+  std::string data;
+  s = cuckoo_->ScanDump(*ctx_, key_, next_iterator, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(has_data);
+  ASSERT_GE(data.size(), redis::kCuckooFilterDumpPayloadHeaderSize + redis::kCuckooFilterDumpPageHeaderSize);
+  EXPECT_EQ(DecodeFixed16(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize), 0U);
+  EXPECT_EQ(DecodeFixed32(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize + sizeof(uint16_t)), 0U);
+  auto hash = redis::CuckooFilterHelper::Hash("scandump-item");
+  auto fingerprint = redis::CuckooFilterHelper::GenerateFingerprint(hash);
+  EXPECT_NE(data.find(static_cast<char>(fingerprint)), std::string::npos);
+}
+
+TEST_F(RedisCuckooFilterTest, ScanDumpUsesRedisBloomChunkBoundaries) {
+  constexpr uint64_t capacity = 16 * 1024 * 1024;
+  constexpr uint8_t bucket_size = 5;
+  constexpr uint32_t page_size = 2 * 1024 * 1024;
+  reserveAndVerify(key_, capacity, bucket_size, 20, 1, page_size);
+
+  bool added = false;
+  auto s = cuckoo_->Add(*ctx_, key_, "chunk-boundary-item", &added);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(added);
+
+  auto metadata = getMetadata(key_);
+  uint32_t num_buckets = 0;
+  s = redis::CuckooFilterHelper::GetFilterNumBuckets(metadata.base_capacity, metadata.expansion, metadata.bucket_size,
+                                                     0, &num_buckets);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  auto filter_size = static_cast<uint64_t>(num_buckets) * metadata.bucket_size;
+  ASSERT_GT(filter_size, redis::kCuckooFilterMaxScanDumpSize);
+  const auto buckets_per_page = page_size / bucket_size;
+  const auto page_count = (num_buckets - 1) / buckets_per_page + 1;
+  const auto max_pages = (redis::kCuckooFilterMaxScanDumpSize - redis::kCuckooFilterDumpPayloadHeaderSize) /
+                         (page_size + redis::kCuckooFilterDumpPageHeaderSize);
+  ASSERT_EQ(max_pages, 7U);
+  ASSERT_GT(page_count, max_pages);
+
+  uint64_t next_iterator = 0;
+  std::string data;
+  bool has_data = false;
+  s = cuckoo_->ScanDump(*ctx_, key_, 0, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 1);
+  EXPECT_EQ(data.size(), 40);
+  EXPECT_EQ(DecodeFixed32(data.data() + redis::kCuckooFilterDumpPayloadHeaderSize + 31), page_size);
+  EXPECT_TRUE(has_data);
+
+  s = cuckoo_->ScanDump(*ctx_, key_, next_iterator, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 1 + max_pages);
+  EXPECT_LE(data.size(), redis::kCuckooFilterMaxScanDumpSize);
+  EXPECT_TRUE(has_data);
+  ASSERT_EQ(data.substr(0, redis::kCuckooFilterDumpMagic.size()), redis::kCuckooFilterDumpMagic);
+  EXPECT_EQ(static_cast<uint8_t>(data[redis::kCuckooFilterDumpMagic.size()]), redis::kCuckooFilterDumpFormatVersion);
+  auto all_chunks = data;
+
+  s = cuckoo_->ScanDump(*ctx_, key_, next_iterator, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 1 + page_count);
+  EXPECT_LE(data.size(), redis::kCuckooFilterMaxScanDumpSize);
+  EXPECT_TRUE(has_data);
+  ASSERT_EQ(data.substr(0, redis::kCuckooFilterDumpMagic.size()), redis::kCuckooFilterDumpMagic);
+  EXPECT_EQ(static_cast<uint8_t>(data[redis::kCuckooFilterDumpMagic.size()]), redis::kCuckooFilterDumpFormatVersion);
+  all_chunks.append(data);
+  auto hash = redis::CuckooFilterHelper::Hash("chunk-boundary-item");
+  auto fingerprint = redis::CuckooFilterHelper::GenerateFingerprint(hash);
+  EXPECT_NE(all_chunks.find(static_cast<char>(fingerprint)), std::string::npos);
+
+  s = cuckoo_->ScanDump(*ctx_, key_, next_iterator, &next_iterator, &data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_EQ(next_iterator, 0);
+  EXPECT_TRUE(data.empty());
+  EXPECT_FALSE(has_data);
+}
+
+TEST_F(RedisCuckooFilterTest, ScanDumpExpansionMatchesAllPages) {
+  CuckooChainMetadata metadata(false);
+  metadata.size = 1;
+  metadata.base_capacity = 100;
+  metadata.bucket_size = 2;
+  metadata.max_iterations = 20;
+  metadata.expansion = 2;
+  metadata.n_filters = 2;
+  metadata.num_deleted_items = 0;
+  metadata.page_size = 8;
+  writeMetadata(key_, metadata);
+
+  std::string expected;
+  std::vector<uint32_t> filter_page_counts;
+  std::vector<size_t> page_lengths;
+  for (uint16_t filter_index = 0; filter_index < metadata.n_filters; ++filter_index) {
+    uint32_t num_buckets = 0;
+    auto s = redis::CuckooFilterHelper::GetFilterNumBuckets(metadata.base_capacity, metadata.expansion,
+                                                            metadata.bucket_size, filter_index, &num_buckets);
+    ASSERT_TRUE(s.ok()) << s.ToString();
+    const auto buckets_per_page = metadata.page_size / metadata.bucket_size;
+    const auto page_count = (num_buckets + buckets_per_page - 1) / buckets_per_page;
+    ASSERT_GT(page_count, 2U);
+    filter_page_counts.push_back(page_count);
+
+    for (uint32_t page_index = 0; page_index < page_count; ++page_index) {
+      const auto first_bucket = page_index * buckets_per_page;
+      const auto page_bucket_count = std::min(buckets_per_page, num_buckets - first_bucket);
+      const auto page_length = page_bucket_count * metadata.bucket_size;
+      page_lengths.push_back(page_length);
+      const bool missing_middle_page = filter_index == 0 && page_index == 1;
+      if (missing_middle_page) {
+        expected.append(page_length, 0);
+        continue;
+      }
+
+      std::string page(page_length, 0);
+      for (size_t i = 0; i < page.size(); ++i) {
+        page[i] = static_cast<char>(filter_index * 40 + page_index + i + 1);
+      }
+      writePage(makePageKey(key_, metadata, filter_index, page_index), page);
+      std::string stored_page;
+      s = readPage(makePageKey(key_, metadata, filter_index, page_index), &stored_page);
+      ASSERT_TRUE(s.ok()) << s.ToString();
+      expected += stored_page;
+    }
+  }
+
+  uint64_t iterator = 0;
+  std::string header;
+  bool has_data = false;
+  auto s = cuckoo_->ScanDump(*ctx_, key_, iterator, &iterator, &header, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(has_data);
+  ASSERT_EQ(header.size(), 40);
+  EXPECT_EQ(DecodeFixed32(header.data() + redis::kCuckooFilterDumpPayloadHeaderSize + 31), metadata.page_size);
+  ASSERT_EQ(iterator, 1);
+
+  std::vector<std::string> dumped_pages(page_lengths.size());
+  while (iterator != 0) {
+    std::string chunk;
+    s = cuckoo_->ScanDump(*ctx_, key_, iterator, &iterator, &chunk, &has_data);
+    ASSERT_TRUE(s.ok()) << s.ToString();
+    if (iterator != 0) {
+      ASSERT_TRUE(has_data);
+      size_t payload_offset = redis::kCuckooFilterDumpPayloadHeaderSize;
+      while (payload_offset < chunk.size()) {
+        const auto current_filter = DecodeFixed16(chunk.data() + payload_offset);
+        const auto current_page = DecodeFixed32(chunk.data() + payload_offset + sizeof(uint16_t));
+        ASSERT_LT(current_filter, filter_page_counts.size());
+        ASSERT_LT(current_page, filter_page_counts[current_filter]);
+        size_t global_page = current_page;
+        for (size_t i = 0; i < current_filter; ++i) global_page += filter_page_counts[i];
+        ASSERT_LT(global_page, page_lengths.size());
+        payload_offset += redis::kCuckooFilterDumpPageHeaderSize;
+        dumped_pages[global_page] = chunk.substr(payload_offset, page_lengths[global_page]);
+        payload_offset += page_lengths[global_page];
+      }
+      ASSERT_EQ(payload_offset, chunk.size());
+    } else {
+      EXPECT_FALSE(has_data);
+      EXPECT_TRUE(chunk.empty());
+    }
+  }
+  std::string dump;
+  for (size_t i = 0; i < page_lengths.size(); ++i) {
+    dump.append(dumped_pages[i].empty() ? std::string(page_lengths[i], 0) : dumped_pages[i]);
+  }
+  EXPECT_EQ(dump, expected);
+}
+
+TEST_F(RedisCuckooFilterTest, ScanDumpUsesPageIterator) {
+  reserveAndVerify(key_, 100, 2, 20, 1);
+  bool added = false;
+  auto s = cuckoo_->Add(*ctx_, key_, "item", &added);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(added);
+
+  uint64_t next_iterator = 0;
+  std::string full_data;
+  bool has_data = false;
+  s = cuckoo_->ScanDump(*ctx_, key_, 1, &next_iterator, &full_data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  ASSERT_TRUE(has_data);
+
+  std::string end_data;
+  s = cuckoo_->ScanDump(*ctx_, key_, next_iterator, &next_iterator, &end_data, &has_data);
+  ASSERT_TRUE(s.ok()) << s.ToString();
+  EXPECT_FALSE(has_data);
+  EXPECT_TRUE(end_data.empty());
+  EXPECT_EQ(next_iterator, 0);
+}

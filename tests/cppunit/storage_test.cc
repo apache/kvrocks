@@ -110,6 +110,27 @@ TEST(Storage, ReadOnlyTransactions) {
   ASSERT_TRUE(!ec);
 }
 
+TEST(Storage, TransactionCommandRollback) {
+  Config config;
+  config.db_dir = "test_transaction_command_rollback";
+  auto cleanup = MakeDBDirCleanup(config.db_dir);
+  auto storage = std::make_unique<engine::Storage>(&config);
+  ASSERT_TRUE(storage->Open().IsOK());
+
+  ASSERT_TRUE(storage->BeginTxn().IsOK());
+  auto batch = storage->GetWriteBatchBase();
+  ASSERT_TRUE(batch->Put("key", "before").ok());
+  const auto before = batch->GetWriteBatch()->Data();
+
+  ASSERT_TRUE(storage->SetTxnSavepoint().IsOK());
+  ASSERT_TRUE(batch->PutLogData("discarded").ok());
+  ASSERT_TRUE(batch->Delete("key").ok());
+  ASSERT_TRUE(batch->Put(storage->GetCFHandle(ColumnFamilyID::Metadata), "metadata", "partial").ok());
+  ASSERT_TRUE(storage->FinishTxnSavepoint(/*keep_writes=*/false).IsOK());
+  EXPECT_EQ(batch->GetWriteBatch()->Data(), before);
+  ASSERT_TRUE(storage->CommitTxn().IsOK());
+}
+
 TEST(Storage, RocksDBDictionaryCompressionOptions) {
   const char *path = "test_storage_options.conf";
   unlink(path);

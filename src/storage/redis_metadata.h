@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "encoding.h"
@@ -100,6 +101,8 @@ enum RedisCommand {
   kRedisCmdBitfield,
   kRedisCmdLMove,
   kRedisCmdHSet,
+  kRedisCmdFlushDB,
+  kRedisCmdFlushAll,
 };
 
 constexpr const char *kErrMsgWrongType = "WRONGTYPE Operation against a key holding the wrong kind of value";
@@ -128,6 +131,7 @@ struct KeyNumStats {
 template <typename T = Slice>
 [[nodiscard]] std::tuple<T, T> ExtractNamespaceKey(Slice ns_key, bool slot_id_encoded);
 [[nodiscard]] std::string ComposeNamespaceKey(const Slice &ns, const Slice &key, bool slot_id_encoded);
+[[nodiscard]] std::pair<std::string, std::string> ComposeNamespaceKeyRange(const Slice &ns);
 [[nodiscard]] std::string ComposeSlotKeyPrefix(const Slice &ns, int slotid);
 [[nodiscard]] std::string ComposeSlotKeyUpperBound(const Slice &ns, int slotid);
 

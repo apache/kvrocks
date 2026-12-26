@@ -478,25 +478,36 @@ rocksdb::Status Database::RandomKey(engine::Context &ctx, const std::string &cur
 }
 
 rocksdb::Status Database::FlushDB(engine::Context &ctx) {
-  auto begin_key = ComposeNamespaceKey(namespace_, "", false);
-  auto end_key = util::StringNext(begin_key);
+  auto [begin_key, end_key] = ComposeNamespaceKeyRange(namespace_);
+  if (end_key.empty()) {
+    // An all-0xff namespace prefix has no finite upper bound.
+    // so append '\0' to the last key to form an exclusive upper bound.
+    auto iter = util::UniqueIterator(ctx, ctx.GetReadOptions(), metadata_cf_handle_);
+    iter->SeekToLast();
+    if (auto s = iter->status(); !s.ok()) return s;
+    end_key = (iter->Valid() && iter->key().starts_with(begin_key)) ? iter->key().ToString() : begin_key;
+    end_key.push_back('\0');
+  }
 
-  return storage_->DeleteRange(ctx, begin_key, end_key);
+  auto batch = storage_->GetWriteBatchBase();
+  if (auto s = batch->DeleteRange(metadata_cf_handle_, begin_key, end_key); !s.ok()) return s;
+  WriteBatchLogData log_data(kRedisNone, {std::to_string(kRedisCmdFlushDB), namespace_});
+  if (auto s = batch->PutLogData(log_data.Encode()); !s.ok()) return s;
+  return storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
 }
 
 rocksdb::Status Database::FlushAll(engine::Context &ctx) {
   auto iter = util::UniqueIterator(ctx, ctx.GetReadOptions(), metadata_cf_handle_);
-  iter->SeekToFirst();
-  if (!iter->Valid()) {
-    return rocksdb::Status::OK();
-  }
-  auto first_key = iter->key().ToString();
   iter->SeekToLast();
-  if (!iter->Valid()) {
-    return rocksdb::Status::OK();
-  }
-  auto last_key = util::StringNext(iter->key().ToString());
-  return storage_->DeleteRange(ctx, first_key, last_key);
+  if (auto s = iter->status(); !s.ok()) return s;
+  auto end_key = iter->Valid() ? iter->key().ToString() : std::string{};
+  end_key.push_back('\0');
+
+  auto batch = storage_->GetWriteBatchBase();
+  if (auto s = batch->DeleteRange(metadata_cf_handle_, "", end_key); !s.ok()) return s;
+  WriteBatchLogData log_data(kRedisNone, {std::to_string(kRedisCmdFlushAll)});
+  if (auto s = batch->PutLogData(log_data.Encode()); !s.ok()) return s;
+  return storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
 }
 
 rocksdb::Status Database::Dump(engine::Context &ctx, const Slice &user_key, std::vector<std::string> *infos) {

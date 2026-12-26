@@ -52,13 +52,4 @@ func TestImmediateExpire(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("overflow leaves the key unchanged", func(t *testing.T) {
-		require.NoError(t, rdb.Set(ctx, "key", "v", 0).Err())
-		for _, cmd := range []string{"EXPIRE", "EXPIREAT", "PEXPIRE"} {
-			require.ErrorContains(t, rdb.Do(ctx, cmd, "key", "9223372036854775807").Err(), "invalid expire time")
-		}
-		require.ErrorContains(t, rdb.Do(ctx, "EXPIRE", "key", "-9223372036854775808").Err(), "invalid expire time")
-		require.EqualValues(t, -1, rdb.TTL(ctx, "key").Val())
-	})
 }

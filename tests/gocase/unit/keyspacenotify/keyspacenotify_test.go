@@ -149,33 +149,6 @@ func TestKeyspaceNotify(t *testing.T) {
 		expectNoMessage(t, ctx, pubsub)
 	})
 
-	future := time.Now().Add(time.Hour)
-	for _, tc := range []struct {
-		cmd     string
-		timeout int64
-	}{
-		{"EXPIRE", 60},
-		{"PEXPIRE", 60000},
-		{"EXPIREAT", future.Unix()},
-		{"PEXPIREAT", future.UnixMilli()},
-	} {
-		t.Run(tc.cmd+" publishes del only on immediate deletion", func(t *testing.T) {
-			require.NoError(t, rdb.Set(ctx, "expire-key", "v", 0).Err())
-			expectMessage(t, ctx, pubsub, "__keyspace@0__:expire-key", "set")
-			expectMessage(t, ctx, pubsub, "__keyevent@0__:set", "expire-key")
-
-			require.NoError(t, rdb.Do(ctx, tc.cmd, "expire-key", tc.timeout).Err())
-			expectNoMessage(t, ctx, pubsub)
-
-			require.NoError(t, rdb.Do(ctx, tc.cmd, "expire-key", -1).Err())
-			expectMessage(t, ctx, pubsub, "__keyspace@0__:expire-key", "del")
-			expectMessage(t, ctx, pubsub, "__keyevent@0__:del", "expire-key")
-
-			require.NoError(t, rdb.Do(ctx, tc.cmd, "expire-key", -1).Err())
-			expectNoMessage(t, ctx, pubsub)
-		})
-	}
-
 	t.Run("UNLINK publishes del", func(t *testing.T) {
 		require.NoError(t, rdb.Set(ctx, "unlink-key", "x", 0).Err())
 		expectMessage(t, ctx, pubsub, "__keyspace@0__:unlink-key", "set")

@@ -21,8 +21,10 @@ package dump
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/apache/kvrocks/tests/gocase/util"
 	"github.com/redis/go-redis/v9"
@@ -219,4 +221,96 @@ func TestDump_SortedInt(t *testing.T) {
 	members := rdb.SMembers(ctx, restoredKey).Val()
 	expectedMembers := []string{"5", "12", "23", "89", "100"}
 	require.ElementsMatch(t, expectedMembers, members)
+}
+
+func TestDump_TDigest(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	// Redis 8.0.6 DUMP after TDIGEST.CREATE src COMPRESSION 20 and TDIGEST.ADD src -5 2 3.5.
+	fixture, err := hex.DecodeString("07814c3212f9360f10000400000000000034400400000000000014c0040000000000000c" +
+		"400240820203020002010400000000000008400400000000000000000400000000000014" +
+		"c0040000000000000040040000000000000c4004000000000000f03f04000000000000f0" +
+		"3f04000000000000f03f000c00c86b5295217d1644")
+	require.NoError(t, err)
+	require.NoError(t, rdb.TDigestCreateWithCompression(ctx, "src", 20).Err())
+	require.NoError(t, rdb.TDigestAdd(ctx, "src", -5, 2, 3.5).Err())
+	before, err := rdb.TDigestInfo(ctx, "src").Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, before.UnmergedNodes)
+
+	payload, err := rdb.Dump(ctx, "src").Result()
+	require.NoError(t, err)
+	// The two-byte RDB version and eight-byte checksum depend on the server.
+	require.Len(t, payload, len(fixture))
+	require.Equal(t, fixture[:len(fixture)-10], []byte(payload[:len(payload)-10]))
+	after, err := rdb.TDigestInfo(ctx, "src").Result()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+
+	for key, data := range map[string]string{"copy": payload, "redis": string(fixture)} {
+		require.NoError(t, rdb.Restore(ctx, key, 0, data).Err())
+		info, err := rdb.TDigestInfo(ctx, key).Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 20, info.Compression)
+		require.EqualValues(t, 3, info.Observations)
+		require.EqualValues(t, 0, info.UnmergedNodes)
+		values, err := rdb.TDigestQuantile(ctx, key, 0, 0.5, 1).Result()
+		require.NoError(t, err)
+		require.Equal(t, []float64{-5, 2, 3.5}, values)
+		require.NoError(t, rdb.TDigestAdd(ctx, key, 7).Err())
+		maximum, err := rdb.TDigestMax(ctx, key).Result()
+		require.NoError(t, err)
+		require.Equal(t, 7.0, maximum)
+	}
+
+	t.Run("single observation from Redis 8.0.6", func(t *testing.T) {
+		// RedisBloom 8.0 saves a lone observation in min and max, without a centroid.
+		data, err := hex.DecodeString("07814c3212f9360f1000040000000000005940040000000000000440040000000000000440" +
+			"02426202000201020004000000000000000004000000000000f03f000c00a43304692d8943ef")
+		require.NoError(t, err)
+		require.NoError(t, rdb.Restore(ctx, "single", 0, string(data)).Err())
+		values, err := rdb.TDigestQuantile(ctx, "single", 0, 0.5, 1).Result()
+		require.NoError(t, err)
+		require.Equal(t, []float64{2.5, 2.5, 2.5}, values)
+	})
+
+	t.Run("empty digest with large compression", func(t *testing.T) {
+		require.NoError(t, rdb.TDigestCreateWithCompression(ctx, "empty", 1000).Err())
+		data, err := rdb.Dump(ctx, "empty").Result()
+		require.NoError(t, err)
+		require.NoError(t, rdb.Restore(ctx, "empty-copy", time.Minute, data).Err())
+		info, err := rdb.TDigestInfo(ctx, "empty-copy").Result()
+		require.NoError(t, err)
+		require.EqualValues(t, 1000, info.Compression)
+		require.Zero(t, info.Observations)
+		require.Positive(t, rdb.PTTL(ctx, "empty-copy").Val())
+		require.NoError(t, rdb.TDigestAdd(ctx, "empty-copy", 1).Err())
+	})
+
+	t.Run("merged centroids and buffered observations", func(t *testing.T) {
+		require.NoError(t, rdb.TDigestCreateWithCompression(ctx, "mixed", 10).Err())
+		input := make([]float64, 100)
+		for i := range input {
+			input[i] = float64(i)
+		}
+		require.NoError(t, rdb.TDigestAdd(ctx, "mixed", input...).Err())
+		require.NoError(t, rdb.TDigestAdd(ctx, "mixed", -1, 100).Err())
+		info, err := rdb.TDigestInfo(ctx, "mixed").Result()
+		require.NoError(t, err)
+		require.Positive(t, info.MergedNodes)
+		require.EqualValues(t, 2, info.UnmergedNodes)
+		data, err := rdb.Dump(ctx, "mixed").Result()
+		require.NoError(t, err)
+		require.NoError(t, rdb.Restore(ctx, "mixed-copy", 0, data).Err())
+		expected, err := rdb.TDigestQuantile(ctx, "mixed", 0, 0.5, 1).Result()
+		require.NoError(t, err)
+		actual, err := rdb.TDigestQuantile(ctx, "mixed-copy", 0, 0.5, 1).Result()
+		require.NoError(t, err)
+		require.Equal(t, expected, actual)
+	})
 }

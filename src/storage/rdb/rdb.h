@@ -29,6 +29,7 @@
 
 #include "status.h"
 #include "types/redis_hash.h"
+#include "types/redis_tdigest.h"
 #include "types/redis_zset.h"
 
 // Redis object type
@@ -38,6 +39,7 @@ constexpr const int RDBTypeSet = 2;
 constexpr const int RDBTypeZSet = 3;
 constexpr const int RDBTypeHash = 4;
 constexpr const int RDBTypeZSet2 = 5;
+constexpr const int RDBTypeModule2 = 7;
 // NOTE: when adding new Redis object type, update LoadObjectType.
 
 // Redis object encoding
@@ -143,6 +145,8 @@ class RDB {
   StatusOr<uint64_t> loadObjectLen(bool *is_encoded);
   StatusOr<double> loadBinaryDouble();
   StatusOr<double> loadDouble();
+  StatusOr<redis::TDigestSnapshot> loadTDigestObject();
+  Status saveTDigestObject(const redis::TDigestSnapshot &snapshot);
 
   StatusOr<int> loadRdbType();
   StatusOr<RedisObjValue> loadRdbObject(int rdbtype, const std::string &key);
@@ -151,8 +155,7 @@ class RDB {
   StatusOr<uint32_t> loadExpiredTimeSeconds();
   StatusOr<uint64_t> loadExpiredTimeMilliseconds(int rdb_version);
 
-  /*0-5 is the basic type of Redis objects and 9-21 is the encoding type of Redis objects.
-   Redis allow basic is 0-7 and 6/7 is for the module type which we don't support here.*/
+  // Whole-file RDB loading does not support module objects (types 6 and 7).
   static bool isObjectType(int type) { return (type >= 0 && type <= 5) || (type >= 9 && type <= 21); };
   static bool isEmptyRedisObject(const RedisObjValue &value);
   static int rdbEncodeInteger(long long value, unsigned char *enc);

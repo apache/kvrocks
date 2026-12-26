@@ -28,6 +28,7 @@
 #include <rocksdb/status.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -137,6 +138,8 @@ class DummyCentroids {
 
 uint32_t constexpr kMaxElements = 1 * 1024;  // 1k doubles
 
+static uint32_t BufferCapacity(uint32_t compression) { return std::min(compression * 6 + 10, kMaxElements); }
+
 rocksdb::Status TDigest::Create(engine::Context& ctx, const Slice& digest_name, const TDigestCreateOptions& options,
                                 bool* exists) {
   if (options.compression > kTDigestMaxCompression) {
@@ -144,9 +147,7 @@ rocksdb::Status TDigest::Create(engine::Context& ctx, const Slice& digest_name, 
   }
 
   auto ns_key = AppendNamespacePrefix(digest_name);
-  auto capacity = options.compression * 6 + 10;
-  capacity = ((capacity < kMaxElements) ? capacity : kMaxElements);
-  TDigestMetadata metadata(options.compression, capacity);
+  TDigestMetadata metadata(options.compression, BufferCapacity(options.compression));
 
   auto status = getMetaDataByNsKey(ctx, ns_key, &metadata);
   *exists = status.ok();
@@ -546,10 +547,8 @@ rocksdb::Status TDigest::Merge(engine::Context& ctx, const Slice& dest_digest,
     }
   }
 
-  auto capacity = compression * 6 + 10;
-  capacity = ((capacity < kMaxElements) ? capacity : kMaxElements);
   dest_metadata.compression = compression;
-  dest_metadata.capacity = capacity;
+  dest_metadata.capacity = BufferCapacity(compression);
   dest_metadata.unmerged_nodes = 0;
   dest_metadata.merged_nodes = merged_data->centroids.size();
   dest_metadata.total_weight = static_cast<uint64_t>(merged_data->total_weight);
@@ -610,6 +609,74 @@ rocksdb::Status TDigest::CDF(engine::Context& ctx, const Slice& digest_name, con
 rocksdb::Status TDigest::GetMetaData(engine::Context& context, const Slice& digest_name, TDigestMetadata* metadata) {
   auto ns_key = AppendNamespacePrefix(digest_name);
   return Database::GetMetadata(context, {kRedisTDigest}, ns_key, metadata);
+}
+
+rocksdb::Status TDigest::GetSnapshotForDump(engine::Context& ctx, const Slice& digest_name, TDigestSnapshot* snapshot) {
+  const auto ns_key = AppendNamespacePrefix(digest_name);
+  TDigestMetadata metadata;
+  auto& data = snapshot->data;
+  std::vector<double> buffer;
+  {
+    // Read metadata, centroids and the pending buffer from the same version.
+    LockGuard guard(storage_->GetLockManager(), ns_key);
+    if (auto s = getMetaDataByNsKey(ctx, ns_key, &metadata); !s.ok()) return s;
+    if (auto s = dumpCentroidsAndBuffer(ctx, ns_key, metadata, &data.centroids, &buffer, nullptr); !s.ok()) return s;
+    if (buffer.size() != metadata.unmerged_nodes) return rocksdb::Status::Corruption("missing TDigest buffer");
+  }
+  data.delta = metadata.compression;
+  data.min = metadata.minimum;
+  data.max = metadata.maximum;
+  data.total_weight = static_cast<double>(metadata.merged_weight);
+  snapshot->merge_times = metadata.merge_times;
+
+  // Redis serializes only merged centroids. DUMP must not flush the live digest's buffer.
+  if (!buffer.empty()) {
+    auto merged = TDigestMerge(buffer, data);
+    if (!merged.IsOK()) return rocksdb::Status::InvalidArgument(merged.Msg());
+    data.centroids = std::move(merged->centroids);
+    data.total_weight = merged->total_weight;
+    ++snapshot->merge_times;
+  }
+
+  // RedisBloom interpolates below the first centroid using (weight / 2 - 1)
+  // as the denominator. Preserve a valid minimum when the first bin spans
+  // different values or has weight two, without changing the weighted sum.
+  if (!data.centroids.empty()) {
+    auto& first = data.centroids.front();
+    if (first.weight == 1 || (first.mean == data.min && first.weight > 2)) return rocksdb::Status::OK();
+    const double weight = first.weight - 1;
+    const double mean = std::min(data.max, std::lerp(first.mean, data.min, -1.0 / weight));
+    first = Centroid(data.min, 1);
+    auto it = std::upper_bound(data.centroids.begin() + 1, data.centroids.end(), mean,
+                               [](double value, const Centroid& c) { return value < c.mean; });
+    data.centroids.emplace(it, mean, weight);
+  }
+  return rocksdb::Status::OK();
+}
+
+rocksdb::Status TDigest::Restore(engine::Context& ctx, const Slice& digest_name, const TDigestSnapshot& snapshot,
+                                 uint64_t expire_ms) {
+  const auto ns_key = AppendNamespacePrefix(digest_name);
+  const auto& data = snapshot.data;
+  auto compression = static_cast<uint32_t>(data.delta);
+  TDigestMetadata metadata(compression, BufferCapacity(compression));
+  metadata.expire = expire_ms;
+  metadata.minimum = data.min;
+  metadata.maximum = data.max;
+  metadata.merge_times = snapshot.merge_times;
+  metadata.merged_nodes = data.centroids.size();
+  metadata.total_weight = static_cast<uint64_t>(data.total_weight);
+  metadata.merged_weight = metadata.total_weight;
+  metadata.total_observations = metadata.total_weight;
+
+  auto batch = storage_->GetWriteBatchBase();
+  WriteBatchLogData log_data(kRedisTDigest);
+  if (auto s = batch->PutLogData(log_data.Encode()); !s.ok()) return s;
+  if (auto s = applyNewCentroids(batch, ns_key, metadata, data.centroids); !s.ok()) return s;
+  std::string metadata_bytes;
+  metadata.Encode(&metadata_bytes);
+  if (auto s = batch->Put(metadata_cf_handle_, ns_key, metadata_bytes); !s.ok()) return s;
+  return storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
 }
 
 rocksdb::Status TDigest::getMetaDataByNsKey(engine::Context& context, const Slice& ns_key, TDigestMetadata* metadata) {

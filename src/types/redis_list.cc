@@ -323,15 +323,21 @@ rocksdb::Status List::Insert(engine::Context &ctx, const Slice &user_key, const 
     new_elem_index = reversed ? --pivot_index : ++pivot_index;
     !reversed ? iter->Next() : iter->Prev();
   }
+  // Read all the elements to move before writing any of them: in MULTI the iterator also reads the write batch,
+  // so it could return the elements this function has just written.
+  std::vector<std::string> elems_to_move;
   for (; iter->Valid() && iter->key().starts_with(prefix); !reversed ? iter->Next() : iter->Prev()) {
-    buf.clear();
-    PutFixed64(&buf, reversed ? --pivot_index : ++pivot_index);
-    std::string to_update_key = InternalKey(ns_key, buf, metadata.version, storage_->IsSlotIdEncoded()).Encode();
-    s = batch->Put(to_update_key, iter->value());
-    if (!s.ok()) return s;
+    elems_to_move.emplace_back(iter->value().ToString());
   }
   if (auto s = iter->status(); !s.ok()) {
     return s;
+  }
+  for (const auto &elem_to_move : elems_to_move) {
+    buf.clear();
+    PutFixed64(&buf, reversed ? --pivot_index : ++pivot_index);
+    std::string to_update_key = InternalKey(ns_key, buf, metadata.version, storage_->IsSlotIdEncoded()).Encode();
+    s = batch->Put(to_update_key, elem_to_move);
+    if (!s.ok()) return s;
   }
   buf.clear();
   PutFixed64(&buf, new_elem_index);

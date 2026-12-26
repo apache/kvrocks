@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -560,6 +561,46 @@ func testList(t *testing.T, configs util.KvrocksServerConfigs) {
 			require.Equal(t, "42", rdb.LRange(ctx, "xlist", 0, 0).Val()[0])
 		})
 	}
+
+	t.Run("LINSERT in MULTI after a write to the same list", func(t *testing.T) {
+		initial := []string{"a", "b", "c", "d", "e"}
+		writes := map[string]struct {
+			apply    func(pipe redis.Pipeliner)
+			expected []string
+		}{
+			"RPUSH": {func(pipe redis.Pipeliner) { pipe.RPush(ctx, "xlist", "f") }, []string{"a", "b", "c", "d", "e", "f"}},
+			"LPUSH": {func(pipe redis.Pipeliner) { pipe.LPush(ctx, "xlist", "f") }, []string{"f", "a", "b", "c", "d", "e"}},
+			"RPOP":  {func(pipe redis.Pipeliner) { pipe.RPop(ctx, "xlist") }, []string{"a", "b", "c", "d"}},
+			"LPOP":  {func(pipe redis.Pipeliner) { pipe.LPop(ctx, "xlist") }, []string{"b", "c", "d", "e"}},
+			"LSET":  {func(pipe redis.Pipeliner) { pipe.LSet(ctx, "xlist", 2, "f") }, []string{"a", "b", "f", "d", "e"}},
+			"DEL and RPUSH": {func(pipe redis.Pipeliner) {
+				pipe.Del(ctx, "xlist")
+				pipe.RPush(ctx, "xlist", "v", "w", "x", "y", "z")
+			}, []string{"v", "w", "x", "y", "z"}},
+		}
+		for name, write := range writes {
+			for i, pivot := range write.expected {
+				for _, where := range []string{"before", "after"} {
+					t.Run(fmt.Sprintf("%s, insert %s index %d", name, where, i), func(t *testing.T) {
+						createList("xlist", initial)
+						pipe := rdb.TxPipeline()
+						write.apply(pipe)
+						inserted := pipe.LInsert(ctx, "xlist", where, pivot, "new")
+						_, err := pipe.Exec(ctx)
+						require.NoError(t, err)
+
+						at := i
+						if where == "after" {
+							at++
+						}
+						expected := slices.Insert(slices.Clone(write.expected), at, "new")
+						require.EqualValues(t, len(expected), inserted.Val())
+						require.Equal(t, expected, rdb.LRange(ctx, "xlist", 0, -1).Val())
+					})
+				}
+			}
+		}
+	})
 
 	t.Run("LINSERT raise error on bad syntax", func(t *testing.T) {
 		util.ErrorRegexp(t, rdb.LInsert(ctx, "xlist", "aft3r", "aa", "42").Err(), ".*syntax.*error.*")

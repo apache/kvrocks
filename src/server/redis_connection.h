@@ -189,7 +189,7 @@ class Connection : public EvbufCallbackBase<Connection> {
   bufferevent *GetBufferEvent() { return bev_; }
   void ExecuteCommands(std::deque<CommandTokens> *to_process_cmds);
   Status ExecuteCommand(engine::Context &ctx, const std::string &cmd_name, const std::vector<std::string> &cmd_tokens,
-                        Commander *current_cmd, std::string *reply);
+                        Commander *current_cmd, uint64_t cmd_flags, std::string *reply);
   bool IsProfilingEnabled(const std::string &cmd);
   void RecordProfilingSampleIfNeed(const std::string &cmd, uint64_t duration);
   void SetImporting() { importing_ = true; }

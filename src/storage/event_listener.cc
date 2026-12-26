@@ -180,6 +180,7 @@ void EventListener::OnBackgroundError(rocksdb::BackgroundErrorReason reason, roc
 void EventListener::OnStallConditionsChanged(const rocksdb::WriteStallInfo &info) {
   WARN("[event_listener/stall_cond_changed] column family: {} write stall condition was changed, from {} to {}",
        info.cf_name, StallConditionType2String(info.condition.prev), StallConditionType2String(info.condition.cur));
+  storage_->OnWriteStallConditionChanged(info.condition.prev, info.condition.cur);
 }
 
 void EventListener::OnTableFileCreated(const rocksdb::TableFileCreationInfo &table_info) {

@@ -567,10 +567,19 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     // Otherwise, we just use 'ConcurrencyGuard' to allow all workers to execute commands at the same time.
     if (is_multi_exec && !(cmd_flags & kCmdBypassMulti)) {
       // No lock guard, because 'exec' command has acquired 'WorkExclusivityGuard'
-    } else if (cmd_flags & kCmdExclusive) {
-      exclusivity = srv_->WorkExclusivityGuard();
     } else {
-      concurrency = srv_->WorkConcurrencyGuard();
+      if (cmd_flags & kCmdExclusive) {
+        exclusivity = srv_->WorkExclusivityGuard();
+      } else {
+        concurrency = srv_->WorkConcurrencyGuard();
+      }
+      // Re-check after acquiring the work guard so a concurrent CLIENT PAUSE that
+      // completed while waiting on the lock is honored before execution.
+      if (srv_->PauseConnIfNeeded(this, cmd_name, cmd_flags)) {
+        multi_error_exit.Disable();
+        to_process_cmds->push_front(std::move(cmd_tokens));
+        return;
+      }
     }
 
     if (srv_->IsLoading() && !(cmd_flags & kCmdLoading)) {
@@ -611,6 +620,9 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
     multi_error_exit.Disable();
     // We don't execute commands, but queue them, and then execute in EXEC command
     if (is_multi_exec && !in_exec_ && !(cmd_flags & kCmdBypassMulti)) {
+      if (!multi_has_write_cmd_ && Server::ShouldPauseCmdInWriteMode(cmd_name, cmd_flags)) {
+        multi_has_write_cmd_ = true;
+      }
       multi_cmds_.emplace_back(std::move(cmd_tokens));
       Reply(redis::SimpleString("QUEUED"));
       continue;
@@ -753,6 +765,7 @@ void Connection::FlushKeyspaceEvents() {
 void Connection::ResetMultiExec() {
   in_exec_ = false;
   multi_error_ = false;
+  multi_has_write_cmd_ = false;
   multi_cmds_.clear();
   // Drop events from failed or aborted transactions.
   pending_keyspace_events_.clear();

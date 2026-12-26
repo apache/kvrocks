@@ -194,6 +194,139 @@ func TestDump_IntegerEncoding(t *testing.T) {
 	}
 }
 
+func TestDump_NonCanonicalIntegerStrings(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	// Expected behavior matches Redis (rdbTryIntegerEncoding / string2ll, issue #3854):
+	// non-canonical integer-like strings (leading zeros, "-0", etc.) must be stored
+	// verbatim in the RDB payload rather than integer-encoded, so RESTORE preserves
+	// exact values and does not merge distinct set/hash/zset elements.
+	t.Run("string values", func(t *testing.T) {
+		nonCanonical := []string{
+			"00", "000", "01", "007", "02134",
+			"00000000000", "00000000001",
+			"-0", "-00", "-01", "-007", "-02134", "-0000000001",
+			"+0", "+1", " 1", "1 ",
+		}
+		for i, v := range nonCanonical {
+			key := fmt.Sprintf("non_canonical_str_%d", i)
+			require.NoError(t, rdb.Set(ctx, key, v, 0).Err())
+			serialized, err := rdb.Dump(ctx, key).Result()
+			require.NoError(t, err)
+			// RDBTypeString (0x00) + 6-bit length prefix + verbatim bytes (matches Redis payload).
+			expectedPrefix := string([]byte{0x00, byte(len(v))}) + v
+			require.Greater(t, len(serialized), len(expectedPrefix))
+			require.Equal(t, expectedPrefix, serialized[:len(expectedPrefix)], "value %q should be stored verbatim", v)
+
+			restoreKey := fmt.Sprintf("restore_%s", key)
+			require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+			require.Equal(t, v, rdb.Get(ctx, restoreKey).Val())
+		}
+
+		// Canonical integers in 32-bit range must still use RDB integer encoding (0xc0/0xc1/0xc2).
+		canonicalCases := []struct {
+			val     string
+			encByte byte
+		}{
+			{"0", 0xc0},
+			{"-128", 0xc0},
+			{"127", 0xc0},
+			{"2134", 0xc1},
+			{"-32768", 0xc1},
+			{"32767", 0xc1},
+			{"-2147483648", 0xc2},
+			{"2147483647", 0xc2},
+		}
+		for i, tc := range canonicalCases {
+			key := fmt.Sprintf("canonical_str_%d", i)
+			require.NoError(t, rdb.Set(ctx, key, tc.val, 0).Err())
+			serialized, err := rdb.Dump(ctx, key).Result()
+			require.NoError(t, err)
+			require.Equal(t, byte(0x00), serialized[0])
+			require.Equal(t, tc.encByte, serialized[1], "canonical value %q should use integer encoding", tc.val)
+
+			restoreKey := fmt.Sprintf("restore_%s", key)
+			require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+			require.Equal(t, tc.val, rdb.Get(ctx, restoreKey).Val())
+		}
+	})
+
+	t.Run("set members", func(t *testing.T) {
+		key := "non_canonical_set"
+		members := []string{"007", "7", "00", "0", "-0", "-07", "-7", "x"}
+		require.NoError(t, rdb.SAdd(ctx, key, members).Err())
+		serialized, err := rdb.Dump(ctx, key).Result()
+		require.NoError(t, err)
+
+		restoreKey := "restore_" + key
+		require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+		require.ElementsMatch(t, members, rdb.SMembers(ctx, restoreKey).Val())
+	})
+
+	t.Run("hash fields and values", func(t *testing.T) {
+		key := "non_canonical_hash"
+		fields := map[string]string{
+			"zip": "02134",
+			"01":  "first",
+			"1":   "second",
+			"-0":  "neg_zero",
+			"0":   "zero",
+			"00":  "-007",
+		}
+		require.NoError(t, rdb.HSet(ctx, key, fields).Err())
+		serialized, err := rdb.Dump(ctx, key).Result()
+		require.NoError(t, err)
+
+		restoreKey := "restore_" + key
+		require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+		require.Equal(t, fields, rdb.HGetAll(ctx, restoreKey).Val())
+	})
+
+	t.Run("zset members", func(t *testing.T) {
+		key := "non_canonical_zset"
+		memberScores := []redis.Z{
+			{Member: "00", Score: 1},
+			{Member: "0", Score: 2},
+			{Member: "-0", Score: 3},
+			{Member: "007", Score: 4},
+			{Member: "7", Score: 5},
+		}
+		require.NoError(t, rdb.ZAdd(ctx, key, memberScores...).Err())
+		serialized, err := rdb.Dump(ctx, key).Result()
+		require.NoError(t, err)
+
+		restoreKey := "restore_" + key
+		require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+		require.EqualValues(t, memberScores, rdb.ZRangeWithScores(ctx, restoreKey, 0, -1).Val())
+	})
+
+	t.Run("bitmap bytes matching non-canonical integer text", func(t *testing.T) {
+		key := "non_canonical_bitmap"
+		raw := "007"
+		for byteIdx, b := range []byte(raw) {
+			for bit := 0; bit < 8; bit++ {
+				if (b & (1 << (7 - bit))) != 0 {
+					require.NoError(t, rdb.SetBit(ctx, key, int64(byteIdx*8+bit), 1).Err())
+				}
+			}
+		}
+		require.Equal(t, "bitmap", rdb.Type(ctx, key).Val())
+		require.Equal(t, raw, rdb.Get(ctx, key).Val())
+
+		serialized, err := rdb.Dump(ctx, key).Result()
+		require.NoError(t, err)
+
+		restoreKey := "restore_" + key
+		require.NoError(t, rdb.RestoreReplace(ctx, restoreKey, 0, serialized).Err())
+		require.Equal(t, raw, rdb.Get(ctx, restoreKey).Val())
+	})
+}
+
 func TestDump_SortedInt(t *testing.T) {
 	srv := util.StartServer(t, map[string]string{})
 	defer srv.Close()

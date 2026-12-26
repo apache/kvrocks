@@ -20,6 +20,7 @@
 #include "storage/rdb/rdb.h"
 
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -295,4 +296,86 @@ TEST_F(RDBTest, LoadEmptyKeys) {
 
   s = keyExist("zset_listpack");
   ASSERT_TRUE(s.IsNotFound());
+}
+
+TEST_F(RDBTest, SaveStringObjectCanonicalIntEncoding) {
+  // Expected behavior matches Redis rdbTryIntegerEncoding / string2ll (issue #3854):
+  // only canonical base-10 integers in the 32-bit signed range use RDB integer encoding,
+  // while non-canonical forms (leading zeros, "-0") and out-of-range values are stored verbatim.
+  auto encode_and_roundtrip = [this](const std::string &value) -> std::string {
+    RDB writer(storage_.get(), ns_, std::make_unique<RdbStringStream>(""));
+    EXPECT_TRUE(writer.SaveStringObject(value).IsOK());
+    std::string encoded = static_cast<RdbStringStream *>(writer.GetStream().get())->GetInput();
+
+    RDB reader(storage_.get(), ns_, std::make_unique<RdbStringStream>(encoded));
+    auto decoded = reader.LoadStringObject();
+    EXPECT_TRUE(decoded.IsOK());
+    if (decoded.IsOK()) {
+      EXPECT_EQ(*decoded, value);
+    }
+    return encoded;
+  };
+
+  struct CanonicalCase {
+    std::string value;
+    uint8_t enc_byte;
+    size_t encoded_len;
+  };
+  const std::vector<CanonicalCase> canonical_cases = {
+      // RDBEncInt8
+      {"0", 0xc0, 2},
+      {"1", 0xc0, 2},
+      {"-1", 0xc0, 2},
+      {"127", 0xc0, 2},
+      {"-128", 0xc0, 2},
+      // RDBEncInt16
+      {"128", 0xc1, 3},
+      {"-129", 0xc1, 3},
+      {"32767", 0xc1, 3},
+      {"-32768", 0xc1, 3},
+      // RDBEncInt32
+      {"32768", 0xc2, 5},
+      {"-32769", 0xc2, 5},
+      {"2147483647", 0xc2, 5},
+      {"-2147483648", 0xc2, 5},
+  };
+  for (const auto &tc : canonical_cases) {
+    std::string encoded = encode_and_roundtrip(tc.value);
+    ASSERT_EQ(encoded.size(), tc.encoded_len) << "value: " << tc.value;
+    ASSERT_EQ(static_cast<uint8_t>(encoded[0]), tc.enc_byte) << "value: " << tc.value;
+  }
+
+  const std::vector<std::string> verbatim_cases = {
+      // Non-canonical integer-like strings (leading zeros, negative zero, signs, whitespace, embedded NUL)
+      "00",
+      "000",
+      "01",
+      "007",
+      "02134",
+      "00000000000",
+      "00000000001",
+      "-0",
+      "-00",
+      "-01",
+      "-007",
+      "-02134",
+      "-0000000001",
+      "+0",
+      "+1",
+      " 1",
+      "1 ",
+      "-",
+      "",
+      std::string("1\0", 2),
+      std::string("0\0", 2),
+      std::string("-1\0", 3),
+      // Out of 32-bit signed integer range
+      "2147483648",
+      "-2147483649",
+  };
+  for (const auto &val : verbatim_cases) {
+    std::string encoded = encode_and_roundtrip(val);
+    std::string expected = std::string(1, static_cast<char>(val.size())) + val;
+    ASSERT_EQ(encoded, expected) << "value len=" << val.size() << " value=" << val;
+  }
 }

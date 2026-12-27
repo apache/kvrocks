@@ -917,6 +917,9 @@ class CommandXPending : public Commander {
 
     auto s = stream_db.GetPendingEntries(ctx, options_, results, ext_results);
     if (!s.ok()) {
+      if (s.IsNotFound()) {
+        return {Status::RedisNoGroup, "No such key '" + stream_name_ + "' or consumer group '" + group_name_ + "'"};
+      }
       return {Status::RedisExecErr, s.ToString()};
     }
     if (options_.with_count) {

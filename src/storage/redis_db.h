@@ -129,6 +129,8 @@ class Database {
   std::string AppendNamespacePrefix(const Slice &user_key);
   [[nodiscard]] rocksdb::Status ClearKeysOfSlotRange(engine::Context &ctx, const rocksdb::Slice &ns,
                                                      const SlotRange &slot_range);
+  [[nodiscard]] rocksdb::Status ClearKeysOfSlotRanges(engine::Context &ctx, const rocksdb::Slice &ns,
+                                                      const std::vector<SlotRange> &slot_ranges);
   [[nodiscard]] rocksdb::Status KeyExist(engine::Context &ctx, const std::string &key);
 
   // Copy <key,value> to <new_key,value> (already an internal key)

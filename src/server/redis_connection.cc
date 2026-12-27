@@ -492,7 +492,6 @@ static bool IsCmdAllowedInStaleData(const std::string &cmd_name) {
 void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
   const Config *config = srv_->GetConfig();
   std::string reply;
-  const std::string &password = config->requirepass;
 
   while (!to_process_cmds->empty()) {
     CommandTokens cmd_tokens = std::move(to_process_cmds->front());
@@ -547,18 +546,6 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       return;
     }
 
-    if (GetNamespace().empty()) {
-      if (!password.empty()) {
-        if (!(cmd_flags & kCmdAuth)) {
-          Reply(redis::Error({Status::RedisNoAuth, "Authentication required."}));
-          continue;
-        }
-      } else {
-        BecomeAdmin();
-        SetNamespace(kDefaultNamespace);
-      }
-    }
-
     std::shared_lock<std::shared_mutex> concurrency;  // Allow concurrency
     std::unique_lock<std::shared_mutex> exclusivity;  // Need exclusivity
     // If the command needs to process exclusively, we need to get 'ExclusivityGuard'
@@ -571,6 +558,18 @@ void Connection::ExecuteCommands(std::deque<CommandTokens> *to_process_cmds) {
       exclusivity = srv_->WorkExclusivityGuard();
     } else {
       concurrency = srv_->WorkConcurrencyGuard();
+    }
+
+    if (GetNamespace().empty()) {
+      if (!config->requirepass.empty()) {
+        if (!(cmd_flags & kCmdAuth)) {
+          Reply(redis::Error({Status::RedisNoAuth, "Authentication required."}));
+          continue;
+        }
+      } else {
+        BecomeAdmin();
+        SetNamespace(kDefaultNamespace);
+      }
     }
 
     if (srv_->IsLoading() && !(cmd_flags & kCmdLoading)) {

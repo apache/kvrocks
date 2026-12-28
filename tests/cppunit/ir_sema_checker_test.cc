@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 
 #include "gtest/gtest.h"
@@ -65,6 +66,22 @@ static IndexMap MakeIndexMap() {
 }
 
 using testing::MatchesRegex;
+
+TEST(SemaCheckerTest, RejectsNonFiniteVectorRange) {
+  auto index_map = MakeIndexMap();
+  SemaChecker checker(index_map);
+  const auto infinity = std::numeric_limits<double>::infinity();
+
+  for (double radius : {infinity, -infinity, std::numeric_limits<double>::quiet_NaN()}) {
+    auto range =
+        std::make_unique<VectorRangeExpr>(std::make_unique<FieldRef>("f4"), std::make_unique<NumericLiteral>(radius),
+                                          std::make_unique<VectorLiteral>(std::vector<double>{1, 2, 3}));
+    SearchExpr query(std::make_unique<IndexRef>("ia"), std::move(range), nullptr, nullptr,
+                     std::make_unique<SelectClause>(std::vector<std::unique_ptr<FieldRef>>{}));
+
+    EXPECT_EQ(checker.Check(&query).Msg(), "vector range must be finite") << radius;
+  }
+}
 
 TEST(SemaCheckerTest, Simple) {
   auto index_map = MakeIndexMap();

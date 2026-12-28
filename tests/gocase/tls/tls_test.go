@@ -54,6 +54,17 @@ func TestTLS(t *testing.T) {
 		f(c)
 	}
 
+	t.Run("TLS: plain and TLS ports reach the same server", func(t *testing.T) {
+		require.NotEqual(t, srv.Port(), srv.TLSPort())
+
+		c := srv.NewClient()
+		defer func() { require.NoError(t, c.Close()) }()
+
+		key := fmt.Sprintf("tls-same-server-%d", time.Now().UnixNano())
+		require.NoError(t, c.Set(ctx, key, "plain", 0).Err())
+		require.Equal(t, "plain", rdb.Get(ctx, key).Val())
+	})
+
 	t.Run("TLS: Not accepting non-TLS connections on a TLS port", func(t *testing.T) {
 		c := srv.NewClientWithOption(&redis.Options{Addr: srv.TLSAddr()})
 		defer func() { require.NoError(t, c.Close()) }()

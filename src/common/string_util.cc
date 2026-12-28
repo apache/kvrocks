@@ -22,6 +22,10 @@
 
 #include <fmt/format.h>
 
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <regex>
 #include <string>
 
@@ -30,12 +34,57 @@
 
 namespace util {
 
+// Formats a double the way Redis replies with one (d2string in Redis' util.c): integral values as integers, and
+// everything else with the shortest digits that round-trip, in plain notation unless the exponent is far from zero.
 std::string Float2String(double d) {
-  if (std::isinf(d)) {
-    return d > 0 ? "inf" : "-inf";
+  if (std::isnan(d)) return "nan";
+  if (std::isinf(d)) return d > 0 ? "inf" : "-inf";
+  if (d == 0) return std::signbit(d) ? "-0" : "0";
+
+  constexpr auto kMaxIntegral = static_cast<double>(std::numeric_limits<int64_t>::max() / 2);
+  if (d >= -kMaxIntegral && d <= kMaxIntegral && static_cast<double>(static_cast<int64_t>(d)) == d) {
+    return std::to_string(static_cast<int64_t>(d));
   }
 
-  return fmt::format("{:.17g}", d);
+  // fmt's default format gives the shortest round-trip digits, e.g. "0.1", "1.5e-07" or "1e+20".
+  std::string shortest = fmt::format("{}", std::fabs(d));
+  int exp = 0;
+  if (auto e = shortest.find('e'); e != std::string::npos) {
+    exp = std::stoi(shortest.substr(e + 1));
+    shortest.resize(e);
+  }
+  std::string digits;
+  if (auto dot = shortest.find('.'); dot != std::string::npos) {
+    exp -= static_cast<int>(shortest.size() - dot - 1);
+    digits = shortest.substr(0, dot) + shortest.substr(dot + 1);
+  } else {
+    digits = shortest;
+  }
+  digits.erase(0, digits.find_first_not_of('0'));
+  while (digits.back() == '0') {
+    digits.pop_back();
+    exp++;
+  }
+
+  // The value is now digits * 10^exp; lay it out like emit_digits in Redis' fpconv_dtoa.c.
+  auto ndigits = static_cast<int>(digits.size());
+  int abs_exp = std::abs(exp + ndigits - 1);
+  std::string out = d < 0 ? "-" : "";
+  if (exp >= 0 && abs_exp < ndigits + 7) {
+    out += digits + std::string(exp, '0');
+  } else if (exp < 0 && (exp > -7 || abs_exp < 4)) {
+    int int_digits = ndigits + exp;
+    if (int_digits <= 0) {
+      out += "0." + std::string(-int_digits, '0') + digits;
+    } else {
+      out += digits.substr(0, int_digits) + "." + digits.substr(int_digits);
+    }
+  } else {
+    out += digits.substr(0, 1);
+    if (ndigits > 1) out += "." + digits.substr(1);
+    out += fmt::format("e{}{}", exp + ndigits - 1 < 0 ? '-' : '+', abs_exp);
+  }
+  return out;
 }
 
 std::string ToLower(std::string in) {

@@ -211,8 +211,10 @@ class CommandExpire : public Commander {
     auto s = redis.Expire(ctx, args_[1], ttl_ * 1000 + util::GetTimeStampMS());
     if (s.ok()) {
       *output = redis::Integer(1);
-    } else {
+    } else if (s.IsNotFound()) {
       *output = redis::Integer(0);
+    } else {
+      return {Status::RedisExecErr, s.ToString()};
     }
     return Status::OK();
   }
@@ -234,8 +236,10 @@ class CommandPExpire : public Commander {
     auto s = redis.Expire(ctx, args_[1], seconds_);
     if (s.ok()) {
       *output = redis::Integer(1);
-    } else {
+    } else if (s.IsNotFound()) {
       *output = redis::Integer(0);
+    } else {
+      return {Status::RedisExecErr, s.ToString()};
     }
     return Status::OK();
   }
@@ -263,8 +267,10 @@ class CommandExpireAt : public Commander {
     auto s = redis.Expire(ctx, args_[1], timestamp_ * 1000);
     if (s.ok()) {
       *output = redis::Integer(1);
-    } else {
+    } else if (s.IsNotFound()) {
       *output = redis::Integer(0);
+    } else {
+      return {Status::RedisExecErr, s.ToString()};
     }
     return Status::OK();
   }
@@ -292,8 +298,10 @@ class CommandPExpireAt : public Commander {
     auto s = redis.Expire(ctx, args_[1], timestamp_);
     if (s.ok()) {
       *output = redis::Integer(1);
-    } else {
+    } else if (s.IsNotFound()) {
       *output = redis::Integer(0);
+    } else {
+      return {Status::RedisExecErr, s.ToString()};
     }
     return Status::OK();
   }

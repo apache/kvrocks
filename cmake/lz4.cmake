@@ -20,8 +20,8 @@ include_guard()
 include(cmake/utils.cmake)
 
 FetchContent_DeclareGitHubWithMirror(lz4
-  lz4/lz4 v1.10.0
-  MD5=0ef5a1dfd7fe28c246275c043531165d
+  lz4/lz4 v1.12.0
+  MD5=df147da6c60ba920e518093b0155ba44
 )
 
 FetchContent_GetProperties(lz4)

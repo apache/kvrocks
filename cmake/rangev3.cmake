@@ -46,3 +46,9 @@ FetchContent_MakeAvailableWithArgs(rangev3
   RANGES_DEBUG_INFO=${WITH_DEBUG_INFO}
   RANGES_NATIVE=${ARG_RANGES_NATIVE}
 )
+
+# range-v3 0.12.0's std forward declarations use _LIBCPP_TEMPLATE_VIS (removed in newer libc++).
+# They are only needed for Clang < 6, so disable them on AppleClang (>= 13).
+if (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    target_compile_definitions(range-v3-meta INTERFACE META_NO_STD_FORWARD_DECLARATIONS)
+endif()

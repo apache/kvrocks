@@ -850,6 +850,14 @@ rocksdb::Status ZSet::GetAllMemberScores(engine::Context &ctx, const Slice &user
   rocksdb::Status s = GetMetadata(ctx, ns_key, &metadata);
   if (!s.ok()) return s.IsNotFound() ? rocksdb::Status::OK() : s;
 
+  return forEachMemberScore(ctx, ns_key, metadata, [member_scores](const Slice &member, double score) {
+    member_scores->emplace_back(MemberScore{member.ToString(), score});
+    return true;
+  });
+}
+
+rocksdb::Status ZSet::forEachMemberScore(engine::Context &ctx, const Slice &ns_key, const ZSetMetadata &metadata,
+                                         const std::function<bool(const Slice &member, double score)> &on_member) {
   std::string prefix_key = InternalKey(ns_key, "", metadata.version, storage_->IsSlotIdEncoded()).Encode();
   std::string next_version_prefix_key =
       InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
@@ -868,10 +876,10 @@ rocksdb::Status ZSet::GetAllMemberScores(engine::Context &ctx, const Slice &user
     Slice score_key = ikey.GetSubKey();
     double score = NAN;
     GetDouble(&score_key, &score);
-    member_scores->emplace_back(MemberScore{score_key.ToString(), score});
+    if (!on_member(score_key, score)) break;
   }
 
-  return rocksdb::Status::OK();
+  return iter->status();
 }
 
 rocksdb::Status ZSet::RandMember(engine::Context &ctx, const Slice &user_key, int64_t command_count,
@@ -890,9 +898,11 @@ rocksdb::Status ZSet::RandMember(engine::Context &ctx, const Slice &user_key, in
   if (metadata.size == 0) return rocksdb::Status::OK();
 
   return ExtractRandMemberFromSet<MemberScore>(
-      unique, count,
-      [this, user_key, &ctx](std::vector<MemberScore> *scores) -> rocksdb::Status {
-        return this->GetAllMemberScores(ctx, user_key, scores);
+      unique, count, metadata.size,
+      [&](const auto &visit) {
+        return forEachMemberScore(ctx, ns_key, metadata, [&visit](const Slice &member, double score) {
+          return visit([&member, score] { return MemberScore{member.ToString(), score}; });
+        });
       },
       member_scores);
 }

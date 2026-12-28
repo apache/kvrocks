@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,9 @@ class Set : public SubKeyScanner {
 
  private:
   rocksdb::Status GetMetadata(engine::Context &ctx, const Slice &ns_key, SetMetadata *metadata);
+  // Iterate over the members until `on_member` returns false
+  rocksdb::Status forEachMember(engine::Context &ctx, const Slice &ns_key, const SetMetadata &metadata,
+                                const std::function<bool(const Slice &member)> &on_member);
 };
 
 }  // namespace redis

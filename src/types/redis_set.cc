@@ -162,6 +162,14 @@ rocksdb::Status Set::Members(engine::Context &ctx, const Slice &user_key, std::v
   rocksdb::Status s = GetMetadata(ctx, ns_key, &metadata);
   if (!s.ok()) return s.IsNotFound() ? rocksdb::Status::OK() : s;
 
+  return forEachMember(ctx, ns_key, metadata, [members](const Slice &member) {
+    members->emplace_back(member.ToString());
+    return true;
+  });
+}
+
+rocksdb::Status Set::forEachMember(engine::Context &ctx, const Slice &ns_key, const SetMetadata &metadata,
+                                   const std::function<bool(const Slice &member)> &on_member) {
   std::string prefix = InternalKey(ns_key, "", metadata.version, storage_->IsSlotIdEncoded()).Encode();
   std::string next_version_prefix = InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
 
@@ -172,9 +180,9 @@ rocksdb::Status Set::Members(engine::Context &ctx, const Slice &user_key, std::v
   auto iter = util::UniqueIterator(ctx, read_options);
   for (iter->Seek(prefix); iter->Valid() && iter->key().starts_with(prefix); iter->Next()) {
     InternalKey ikey(iter->key(), storage_->IsSlotIdEncoded());
-    members->emplace_back(ikey.GetSubKey().ToString());
+    if (!on_member(ikey.GetSubKey())) break;
   }
-  return rocksdb::Status::OK();
+  return iter->status();
 }
 
 rocksdb::Status Set::IsMember(engine::Context &ctx, const Slice &user_key, const Slice &member, bool *flag) {
@@ -234,8 +242,11 @@ rocksdb::Status Set::Take(engine::Context &ctx, const Slice &user_key, std::vect
   }
   members->clear();
   s = ExtractRandMemberFromSet<std::string>(
-      unique, count,
-      [this, user_key, &ctx](std::vector<std::string> *samples) { return this->Members(ctx, user_key, samples); },
+      unique, count, metadata.size,
+      [&](const auto &visit) {
+        return forEachMember(ctx, ns_key, metadata,
+                             [&visit](const Slice &member) { return visit([&member] { return member.ToString(); }); });
+      },
       members);
   if (!s.ok()) {
     return s;

@@ -24,9 +24,11 @@
 #include <sys/time.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <limits>
 
 #include "cluster/redis_slot.h"
 #include "encoding.h"
@@ -530,9 +532,15 @@ uint32_t BloomChainMetadata::GetCapacity() const {
 
   // the sum of Geometric progression
   if (expansion == 1) {
-    return base_capacity * n_filters;
+    uint64_t total = static_cast<uint64_t>(base_capacity) * n_filters;
+    return total > std::numeric_limits<uint32_t>::max() ? std::numeric_limits<uint32_t>::max()
+                                                        : static_cast<uint32_t>(total);
   }
-  return static_cast<uint32_t>(base_capacity * (1 - pow(expansion, n_filters)) / (1 - expansion));
+  double total = base_capacity * (1 - std::pow(expansion, n_filters)) / (1 - expansion);
+  if (!std::isfinite(total) || total < 0 || total >= std::numeric_limits<uint32_t>::max()) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  return static_cast<uint32_t>(total);
 }
 
 void JsonMetadata::Encode(std::string *dst) const {

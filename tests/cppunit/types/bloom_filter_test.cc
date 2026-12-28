@@ -175,6 +175,9 @@ TEST(OptimalValueTest, TestBloomFilter) {
 
   test_optimal_num_estimation(std::numeric_limits<uint32_t>::max(), 0.01, kMaximumBloomFilterBytes * 8);
   test_optimal_num_estimation(std::numeric_limits<uint32_t>::max(), 0.25, kMaximumBloomFilterBytes * 8);
+  test_optimal_num_estimation(10, std::numeric_limits<double>::quiet_NaN(), kMaximumBloomFilterBytes * 8);
+  test_optimal_num_estimation(10, std::numeric_limits<double>::infinity(), kMaximumBloomFilterBytes * 8);
+  test_optimal_num_estimation(10, 1e-300, kMaximumBloomFilterBytes * 8);
 }
 
 }  // namespace test

@@ -20,6 +20,9 @@
 
 #include "redis_bloom_chain.h"
 
+#include <cmath>
+#include <limits>
+
 #include "types/bloom_filter.h"
 
 namespace redis {
@@ -96,9 +99,11 @@ rocksdb::Status BloomChain::createBloomChain(engine::Context &ctx, const Slice &
 rocksdb::Status BloomChain::createBloomFilterInBatch(const Slice &ns_key, BloomChainMetadata *metadata,
                                                      ObserverOrUniquePtr<rocksdb::WriteBatchBase> &batch,
                                                      std::string *bf_data) {
-  uint32_t bloom_filter_bytes = BlockSplitBloomFilter::OptimalNumOfBytes(
-      static_cast<uint32_t>(metadata->base_capacity * pow(metadata->expansion, metadata->n_filters)),
-      metadata->error_rate);
+  double scaled_capacity = metadata->base_capacity * std::pow(metadata->expansion, metadata->n_filters);
+  uint32_t capacity = (!std::isfinite(scaled_capacity) || scaled_capacity >= std::numeric_limits<uint32_t>::max())
+                          ? std::numeric_limits<uint32_t>::max()
+                          : static_cast<uint32_t>(scaled_capacity);
+  uint32_t bloom_filter_bytes = BlockSplitBloomFilter::OptimalNumOfBytes(capacity, metadata->error_rate);
   metadata->n_filters += 1;
   metadata->bloom_bytes += bloom_filter_bytes;
 

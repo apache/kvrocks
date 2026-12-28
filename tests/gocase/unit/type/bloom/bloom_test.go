@@ -62,6 +62,10 @@ func testBloom(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "abc", "1000").Err(), "ERR Bad error rate")
 		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "-0.03", "1000").Err(), "ERR error rate should be between 0 and 1")
 		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "1", "1000").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "nan", "1000").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "-nan", "1000").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "inf", "1000").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.reserve", key, "-inf", "1000").Err(), "ERR error rate should be between 0 and 1")
 	})
 
 	t.Run("Reserve a bloom filter with wrong capacity", func(t *testing.T) {
@@ -253,6 +257,10 @@ func testBloom(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "abc", "items", "items1").Err(), "ERR Bad error rate")
 		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "-0.03", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
 		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "1", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "nan", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "-nan", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "inf", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
+		require.ErrorContains(t, rdb.Do(ctx, "bf.insert", key, "error", "-inf", "items", "items1").Err(), "ERR error rate should be between 0 and 1")
 
 		require.NoError(t, rdb.Do(ctx, "bf.insert", key, "error", "0.0001", "items", "items1").Err())
 		require.Equal(t, []interface{}{"Capacity", int64(100), "Size", int64(512), "Number of filters", int64(1), "Number of items inserted", int64(1), "Expansion rate", int64(2)}, rdb.Do(ctx, "bf.info", key).Val())

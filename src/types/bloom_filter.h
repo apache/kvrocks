@@ -119,8 +119,8 @@ class BlockSplitBloomFilter {
     const double m = -8.0 * ndv / log(1 - pow(fpp, 1.0 / 8));
     uint32_t num_bits = 0;
 
-    // Handle overflow.
-    if (m < 0 || m > kMaximumBloomFilterBytes << 3) {
+    // Handle overflow and non-finite results.
+    if (!std::isfinite(m) || m < 0 || m > kMaximumBloomFilterBytes << 3) {
       num_bits = static_cast<uint32_t>(kMaximumBloomFilterBytes << 3);
     } else {
       num_bits = static_cast<uint32_t>(m);

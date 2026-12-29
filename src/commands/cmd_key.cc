@@ -527,6 +527,20 @@ class CommandSort : public Commander {
       return {Status::RedisExecErr, s.ToString()};
     }
 
+    // A key that doesn't exist sorts like an empty list, as in Redis: SORT replies with an empty
+    // array, and SORT ... STORE deletes the destination and replies 0.
+    if (type == RedisType::kRedisNone) {
+      if (sort_argument_.storekey.empty()) {
+        *output = redis::MultiLen(0);
+      } else {
+        if (auto s = redis.Del(ctx, sort_argument_.storekey); !s.ok() && !s.IsNotFound()) {
+          return {Status::RedisExecErr, s.ToString()};
+        }
+        *output = redis::Integer(0);
+      }
+      return Status::OK();
+    }
+
     if (type != RedisType::kRedisList && type != RedisType::kRedisSet && type != RedisType::kRedisZSet) {
       return {Status::RedisWrongType, "Operation against a key holding the wrong kind of value"};
     }

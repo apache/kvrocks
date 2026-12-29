@@ -97,6 +97,37 @@ func TestSortLengthLimit(t *testing.T) {
 	})
 }
 
+func TestSortMissingKey(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	t.Run("SORT and SORT_RO on a missing key reply with an empty array", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "missing").Err())
+		for _, args := range [][]interface{}{
+			{"sort", "missing"},
+			{"sort", "missing", "alpha", "desc", "limit", "0", "10"},
+			{"sort", "missing", "by", "nosort"},
+			{"sort_ro", "missing"},
+		} {
+			require.Equal(t, []interface{}{}, rdb.Do(ctx, args...).Val(), args)
+		}
+	})
+
+	t.Run("SORT ... STORE on a missing key deletes the destination and replies 0", func(t *testing.T) {
+		require.NoError(t, rdb.Del(ctx, "missing").Err())
+		require.NoError(t, rdb.RPush(ctx, "dst", "a", "b").Err())
+		require.EqualValues(t, 0, rdb.Do(ctx, "sort", "missing", "store", "dst").Val())
+		require.EqualValues(t, 0, rdb.Exists(ctx, "dst").Val())
+
+		require.EqualValues(t, 0, rdb.Do(ctx, "sort", "missing", "store", "dst").Val())
+		require.EqualValues(t, 0, rdb.Exists(ctx, "dst").Val())
+	})
+}
+
 func TestListSort(t *testing.T) {
 	srv := util.StartServer(t, map[string]string{})
 	defer srv.Close()

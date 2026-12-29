@@ -441,6 +441,44 @@ func TestConfigRocksDBOptions(t *testing.T) {
 	})
 }
 
+func TestConfigPendingCompactionBytesLimits(t *testing.T) {
+	t.Parallel()
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	const soft = "rocksdb.soft_pending_compaction_bytes_limit"
+	const hard = "rocksdb.hard_pending_compaction_bytes_limit"
+	const pattern = "rocksdb.*_pending_compaction_bytes_limit"
+	limits, err := rdb.ConfigGet(ctx, pattern).Result()
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{soft: "68719476736", hard: "274877906944"}, limits)
+
+	for _, key := range []string{soft, hard} {
+		require.ErrorContains(t, rdb.ConfigSet(ctx, key, "-1").Err(), "not started as an integer")
+		require.ErrorContains(t, rdb.ConfigSet(ctx, key, "18446744073709551616").Err(), "out of range of integer type")
+	}
+
+	want := map[string]string{soft: "0", hard: strconv.FormatUint(math.MaxUint64, 10)}
+	for key, value := range want {
+		require.NoError(t, rdb.ConfigSet(ctx, key, value).Err())
+	}
+	limits, err = rdb.ConfigGet(ctx, pattern).Result()
+	require.NoError(t, err)
+	require.Equal(t, want, limits)
+
+	require.NoError(t, rdb.ConfigRewrite(ctx).Err())
+	srv.Restart()
+	cli := srv.NewClient()
+	defer func() { require.NoError(t, cli.Close()) }()
+	limits, err = cli.ConfigGet(ctx, pattern).Result()
+	require.NoError(t, err)
+	require.Equal(t, want, limits)
+}
+
 func TestConfigSstFileDeleteRateBytesPerSec(t *testing.T) {
 	t.Parallel()
 	srv := util.StartServer(t, map[string]string{})

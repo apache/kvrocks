@@ -29,6 +29,7 @@
 #include "commands/commander.h"
 #include "config/config_util.h"
 #include "server/server.h"
+#include "test_base.h"
 
 TEST(Config, GetAndSet) {
   const char *path = "test.conf";
@@ -252,6 +253,40 @@ TEST(Config, DumpConfigLine) {
   ASSERT_EQ(DumpConfigLine({"a", "x y"}), "a \"x y\"");
   ASSERT_EQ(DumpConfigLine({"a", "xy"}), "a xy");
   ASSERT_EQ(DumpConfigLine({"a", "x\n"}), "a \"x\\n\"");
+}
+
+TEST(Config, PendingCompactionBytesLimits) {
+  Config config;
+  config.db_dir = "test_pending_compaction_limits_dir";
+  auto cleanup = MakeDBDirCleanup(config.db_dir);
+  const std::string kSoft = "rocksdb.soft_pending_compaction_bytes_limit";
+  const std::string kHard = "rocksdb.hard_pending_compaction_bytes_limit";
+  ASSERT_TRUE(config.Set(nullptr, kSoft, "100").IsOK());
+  ASSERT_TRUE(config.Set(nullptr, kHard, "200").IsOK());
+
+  engine::Storage storage(&config);
+  ASSERT_TRUE(storage.Open().IsOK());
+  Server server(&storage, &config);
+  const auto check_limits = [&storage](uint64_t soft, uint64_t hard) {
+    for (auto *cf : *storage.GetCFHandles()) {
+      const auto options = storage.GetDB()->GetOptions(cf);
+      EXPECT_EQ(options.soft_pending_compaction_bytes_limit, soft) << cf->GetName();
+      EXPECT_EQ(options.hard_pending_compaction_bytes_limit, hard) << cf->GetName();
+    }
+  };
+  check_limits(100, 200);
+
+  ASSERT_TRUE(config.Set(&server, kHard, "50").IsOK());
+  check_limits(50, 50);
+  ASSERT_TRUE(config.Set(&server, kHard, "300").IsOK());
+  check_limits(100, 300);
+
+  ASSERT_TRUE(config.Set(&server, kSoft, "0").IsOK());
+  check_limits(300, 300);
+  ASSERT_TRUE(config.Set(&server, kHard, "0").IsOK());
+  check_limits(0, 0);
+  ASSERT_TRUE(config.Set(&server, kSoft, "150").IsOK());
+  check_limits(150, 0);
 }
 
 TEST(Config, DisableL0Slowdown) {

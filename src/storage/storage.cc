@@ -220,6 +220,8 @@ rocksdb::Options Storage::InitRocksDBOptions() {
                                                : config_->rocks_db.level0_slowdown_writes_trigger;
   options.level0_stop_writes_trigger = config_->rocks_db.level0_stop_writes_trigger;
   options.level0_file_num_compaction_trigger = config_->rocks_db.level0_file_num_compaction_trigger;
+  options.soft_pending_compaction_bytes_limit = config_->rocks_db.soft_pending_compaction_bytes_limit;
+  options.hard_pending_compaction_bytes_limit = config_->rocks_db.hard_pending_compaction_bytes_limit;
   options.max_bytes_for_level_base = config_->rocks_db.max_bytes_for_level_base;
   options.max_bytes_for_level_multiplier = config_->rocks_db.max_bytes_for_level_multiplier;
   options.level_compaction_dynamic_level_bytes = config_->rocks_db.level_compaction_dynamic_level_bytes;

@@ -123,7 +123,7 @@ class CommandPop : public Commander {
       if (s.IsNotFound()) {
         *output = conn->NilArray();
       } else {
-        *output = conn->MultiBulkString(elems);
+        *output = redis::ArrayOfBulkStrings(elems);
       }
     } else {
       std::string elem;
@@ -214,7 +214,7 @@ class CommandLMPop : public Commander {
     if (elems.empty()) {
       *output = conn->NilString();
     } else {
-      std::string elems_bulk = conn->MultiBulkString(elems);
+      std::string elems_bulk = redis::ArrayOfBulkStrings(elems);
       *output = redis::Array({redis::BulkString(chosen_key), std::move(elems_bulk)});
     }
 
@@ -304,7 +304,7 @@ class CommandBPop : public BlockingCommander {
         conn_->Reply(conn_->MultiBulkString({"", ""}));
       } else {
         conn_->GetServer()->UpdateWatchedKeysManually({*last_key_ptr});
-        conn_->Reply(conn_->MultiBulkString({*last_key_ptr, std::move(elem)}));
+        conn_->Reply(redis::ArrayOfBulkStrings({*last_key_ptr, std::move(elem)}));
       }
     } else if (!s.IsNotFound()) {
       conn_->Reply(redis::Error({Status::NotOK, s.ToString()}));
@@ -427,7 +427,7 @@ class CommandBLMPop : public BlockingCommander {
     if (s.ok()) {
       if (!elems.empty()) {
         conn_->GetServer()->UpdateWatchedKeysManually({chosen_key});
-        std::string elems_bulk = conn_->MultiBulkString(elems);
+        std::string elems_bulk = redis::ArrayOfBulkStrings(elems);
         conn_->Reply(redis::Array({redis::BulkString(chosen_key), std::move(elems_bulk)}));
       }
     } else if (!s.IsNotFound()) {

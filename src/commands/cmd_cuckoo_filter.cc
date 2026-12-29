@@ -222,16 +222,18 @@ class CommandCFMExists : public Commander {
   std::vector<std::string> items_;
 };
 
-class CommandCFInsert : public Commander {
+template <bool CheckExists>
+class CommandCFInsertBase : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
-    // CF.INSERT key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]
+    // CF.INSERT / CF.INSERTNX key [CAPACITY capacity] [NOCREATE] ITEMS item [item ...]
     if (args.size() < 4) {
       return {Status::RedisParseErr, errWrongNumOfArguments};
     }
 
     insert_options_ = CuckooFilterInsertOptions{};
-    has_items_ = false;
+    insert_options_.check_items_exists = CheckExists;
+    bool has_items = false;
     items_.clear();
 
     CommandParser parser(args, 2);
@@ -248,14 +250,14 @@ class CommandCFInsert : public Commander {
       } else if (parser.EatEqICase("NOCREATE")) {
         insert_options_.auto_create = false;
       } else if (parser.EatEqICase("ITEMS")) {
-        has_items_ = true;
+        has_items = true;
         break;
       } else {
         return {Status::RedisParseErr, errInvalidSyntax};
       }
     }
 
-    if (!has_items_) {
+    if (!has_items) {
       return {Status::RedisParseErr, errInvalidSyntax};
     }
 
@@ -282,12 +284,19 @@ class CommandCFInsert : public Commander {
 
     *output = redis::MultiLen(items_.size());
     for (const auto &ret : rets) {
+      if (!CheckExists && conn->GetProtocolVersion() == RESP::v3) {
+        *output += conn->Bool(ret == CuckooFilterInsertResult::kOk);
+        continue;
+      }
       switch (ret) {
         case CuckooFilterInsertResult::kOk:
-          *output += conn->Bool(true);
+          *output += redis::Integer(1);
           break;
         case CuckooFilterInsertResult::kFull:
-          *output += conn->GetProtocolVersion() == RESP::v3 ? conn->Bool(false) : redis::Integer(-1);
+          *output += redis::Integer(-1);
+          break;
+        case CuckooFilterInsertResult::kExists:
+          *output += redis::Integer(0);
           break;
       }
     }
@@ -297,9 +306,11 @@ class CommandCFInsert : public Commander {
 
  private:
   CuckooFilterInsertOptions insert_options_;
-  bool has_items_ = false;
   std::vector<std::string> items_;
 };
+
+using CommandCFInsert = CommandCFInsertBase<false>;
+using CommandCFInsertNx = CommandCFInsertBase<true>;
 
 class CommandCFInfo : public Commander {
  private:
@@ -463,6 +474,7 @@ REDIS_REGISTER_COMMANDS(CuckooFilter, MakeCmdAttr<CommandCFReserve>("cf.reserve"
                         MakeCmdAttr<CommandCFExists>("cf.exists", 3, "read-only", 1, 1, 1),
                         MakeCmdAttr<CommandCFMExists>("cf.mexists", -3, "read-only", 1, 1, 1),
                         MakeCmdAttr<CommandCFInsert>("cf.insert", -4, "write", 1, 1, 1),
+                        MakeCmdAttr<CommandCFInsertNx>("cf.insertnx", -4, "write", 1, 1, 1),
                         MakeCmdAttr<CommandCFCount>("cf.count", 3, "read-only", 1, 1, 1),
                         MakeCmdAttr<CommandCFInfo>("cf.info", -2, "read-only", 1, 1, 1))
 

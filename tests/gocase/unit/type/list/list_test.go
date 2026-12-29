@@ -726,6 +726,31 @@ func testList(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.Equal(t, []string{}, rdb.RPopCount(ctx, "listcount", 0).Val())
 	})
 
+	t.Run("pop commands return empty string elements as empty strings, not nil", func(t *testing.T) {
+		rd := srv.NewTCPClient()
+		defer func() { require.NoError(t, rd.Close()) }()
+		mustRead := func(lines ...string) {
+			for _, line := range lines {
+				rd.MustRead(t, line)
+			}
+		}
+
+		require.NoError(t, rdb.Del(ctx, "emptyelems").Err())
+		require.EqualValues(t, 6, rdb.RPush(ctx, "emptyelems", "", "a", "", "", "", "").Val())
+
+		require.NoError(t, rd.WriteArgs("lpop", "emptyelems", "2"))
+		mustRead("*2", "$0", "", "$1", "a")
+		require.NoError(t, rd.WriteArgs("rpop", "emptyelems", "1"))
+		mustRead("*1", "$0", "")
+		require.NoError(t, rd.WriteArgs("lmpop", "1", "emptyelems", "right", "count", "1"))
+		mustRead("*2", "$10", "emptyelems", "*1", "$0", "")
+		require.NoError(t, rd.WriteArgs("brpop", "emptyelems", "1"))
+		mustRead("*2", "$10", "emptyelems", "$0", "")
+		require.NoError(t, rd.WriteArgs("blmpop", "1", "1", "emptyelems", "left", "count", "1"))
+		mustRead("*2", "$10", "emptyelems", "*1", "$0", "")
+		require.EqualValues(t, 0, rdb.Exists(ctx, "emptyelems").Val())
+	})
+
 	t.Run("LPOP/RPOP against non existing key", func(t *testing.T) {
 		require.NoError(t, rdb.Del(ctx, "non_existing_key").Err())
 		require.EqualError(t, rdb.LPop(ctx, "non_existing_key").Err(), redis.Nil.Error())

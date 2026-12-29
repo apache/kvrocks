@@ -30,20 +30,6 @@
 #include "config/config_util.h"
 #include "server/server.h"
 
-namespace {
-
-size_t CountSubstring(const std::string &text, const std::string &substring) {
-  size_t count = 0;
-  size_t pos = 0;
-  while ((pos = text.find(substring, pos)) != std::string::npos) {
-    count++;
-    pos += substring.size();
-  }
-  return count;
-}
-
-}  // namespace
-
 TEST(Config, GetAndSet) {
   const char *path = "test.conf";
   Config config;
@@ -145,8 +131,6 @@ TEST(Config, GetAndSet) {
       {"rocksdb.wal_size_limit_mb", "16"},
       {"rocksdb.enable_pipelined_write", "no"},
       {"rocksdb.cache_index_and_filter_blocks", "no"},
-      {"rocksdb.metadata_block_cache_size", "100"},
-      {"rocksdb.subkey_block_cache_size", "100"},
       {"rocksdb.row_cache_size", "100"},
       {"rocksdb.rate_limiter_auto_tuned", "yes"},
       {"rocksdb.compression_level", "32767"},
@@ -162,90 +146,99 @@ TEST(Config, GetAndSet) {
   }
 }
 
-TEST(Config, WarnForLegacyBlockCacheSettingsFromConfigFile) {
-  const char *path = "test_legacy_block_cache.conf";
-  std::ofstream output_file(path, std::ios::out);
-  output_file << "rocksdb.metadata_block_cache_size 100\n";
-  output_file << "rocksdb.metadata_block_cache_size 101\n";
-  output_file << "rocksdb.subkey_block_cache_size 200\n";
-  output_file << "rocksdb.subkey_block_cache_size 201\n";
-  output_file.close();
-
-  CLIOptions options(path);
-  options.cli_options = {
-      {"rocksdb.metadata_block_cache_size", "102"},
-      {"rocksdb.subkey_block_cache_size", "202"},
-  };
-
-  testing::internal::CaptureStdout();
-  Config config;
-  auto status = config.Load(options);
-  auto second_status = config.Load(options);
-  auto output = testing::internal::GetCapturedStdout();
-  unlink(path);
-
-  ASSERT_TRUE(status.IsOK()) << status.Msg();
-  ASSERT_TRUE(second_status.IsOK()) << second_status.Msg();
-  EXPECT_EQ(config.rocks_db.metadata_block_cache_size, 102);
-  EXPECT_EQ(config.rocks_db.subkey_block_cache_size, 202);
-
-  const std::string metadata_warning =
-      "WARNING: 'rocksdb.metadata_block_cache_size' at line 1 is deprecated but still works for now. "
-      "Use 'rocksdb.block_cache_size' instead.";
-  const std::string subkey_warning =
-      "WARNING: 'rocksdb.subkey_block_cache_size' at line 3 is deprecated but still works for now. "
-      "Use 'rocksdb.block_cache_size' instead.";
-  EXPECT_NE(output.find(metadata_warning), std::string::npos);
-  EXPECT_NE(output.find(subkey_warning), std::string::npos);
-  EXPECT_EQ(CountSubstring(output, "WARNING: 'rocksdb.metadata_block_cache_size'"), 1);
-  EXPECT_EQ(CountSubstring(output, "WARNING: 'rocksdb.subkey_block_cache_size'"), 1);
-}
-
-TEST(Config, WarnForLegacyBlockCacheSettingsFromCLI) {
-  CLIOptions options;
-  options.cli_options = {
-      {"rocksdb.metadata_block_cache_size", "300"},
-      {"rocksdb.metadata_block_cache_size", "301"},
-      {"rocksdb.subkey_block_cache_size", "400"},
-      {"rocksdb.subkey_block_cache_size", "401"},
-  };
-
-  testing::internal::CaptureStdout();
-  Config config;
-  auto status = config.Load(options);
-  auto output = testing::internal::GetCapturedStdout();
-
-  ASSERT_TRUE(status.IsOK()) << status.Msg();
-  EXPECT_EQ(config.rocks_db.metadata_block_cache_size, 301);
-  EXPECT_EQ(config.rocks_db.subkey_block_cache_size, 401);
-
-  const std::string metadata_warning =
-      "WARNING: 'rocksdb.metadata_block_cache_size' at line -1 is deprecated but still works for now. "
-      "Use 'rocksdb.block_cache_size' instead.";
-  const std::string subkey_warning =
-      "WARNING: 'rocksdb.subkey_block_cache_size' at line -1 is deprecated but still works for now. "
-      "Use 'rocksdb.block_cache_size' instead.";
-  EXPECT_NE(output.find(metadata_warning), std::string::npos);
-  EXPECT_NE(output.find(subkey_warning), std::string::npos);
-  EXPECT_EQ(CountSubstring(output, "WARNING: 'rocksdb.metadata_block_cache_size'"), 1);
-  EXPECT_EQ(CountSubstring(output, "WARNING: 'rocksdb.subkey_block_cache_size'"), 1);
-}
-
-TEST(Config, NoLegacyBlockCacheWarningWithoutExplicitSettings) {
-  const char *path = "test_current_block_cache.conf";
-  std::ofstream output_file(path, std::ios::out);
-  output_file << "rocksdb.block_cache_size 4096\n";
-  output_file.close();
+TEST(Config, DeprecatedBlockCacheSettings) {
+  const char *path = "test_deprecated_block_cache.conf";
+  {
+    std::ofstream output_file(path, std::ios::out);
+    output_file << "rocksdb.metadata_block_cache_size 100\n";
+    output_file << "rocksdb.subkey_block_cache_size 200\n";
+  }
 
   testing::internal::CaptureStdout();
   Config config;
   auto status = config.Load(CLIOptions(path));
   auto output = testing::internal::GetCapturedStdout();
+
+  ASSERT_TRUE(status.IsOK()) << status.Msg();
+  EXPECT_EQ(config.rocks_db.block_cache_size, 4096);
+  EXPECT_EQ(output,
+            "WARNING: 'rocksdb.metadata_block_cache_size' at line 1 is deprecated and does not take effect."
+            " The configured value is ignored; set 'rocksdb.block_cache_size' instead.\n"
+            "WARNING: 'rocksdb.subkey_block_cache_size' at line 2 is deprecated and does not take effect."
+            " The configured value is ignored; set 'rocksdb.block_cache_size' instead.\n");
+
+  std::ofstream(path, std::ios::out).close();
+  CLIOptions options(path);
+  options.cli_options = {
+      {"rocksdb.metadata_block_cache_size", "300"},
+      {"rocksdb.subkey_block_cache_size", "400"},
+  };
+
+  testing::internal::CaptureStdout();
+  Config cli_config;
+  status = cli_config.Load(options);
+  output = testing::internal::GetCapturedStdout();
   unlink(path);
 
   ASSERT_TRUE(status.IsOK()) << status.Msg();
-  EXPECT_EQ(output.find("rocksdb.metadata_block_cache_size"), std::string::npos);
-  EXPECT_EQ(output.find("rocksdb.subkey_block_cache_size"), std::string::npos);
+  EXPECT_EQ(cli_config.rocks_db.block_cache_size, 4096);
+  EXPECT_EQ(output,
+            "WARNING: 'rocksdb.metadata_block_cache_size' at line -1 is deprecated and does not take effect."
+            " The configured value is ignored; set 'rocksdb.block_cache_size' instead.\n"
+            "WARNING: 'rocksdb.subkey_block_cache_size' at line -1 is deprecated and does not take effect."
+            " The configured value is ignored; set 'rocksdb.block_cache_size' instead.\n");
+}
+
+TEST(Config, BlockCacheSizeLoading) {
+  EXPECT_EQ(Config().rocks_db.block_cache_size, 4096);
+  const char *path = "test_block_cache_loading.conf";
+  for (bool cli : {false, true}) {
+    for (int value : {0, 128}) {
+      {
+        std::ofstream file(path);
+        if (!cli) file << "rocksdb.block_cache_size " << value << "\n";
+      }
+      CLIOptions options(path);
+      if (cli) options.cli_options = {{"rocksdb.block_cache_size", std::to_string(value)}};
+      Config config;
+      testing::internal::CaptureStdout();
+      auto status = config.Load(options);
+      auto output = testing::internal::GetCapturedStdout();
+      ASSERT_TRUE(status.IsOK()) << status.Msg();
+      const int expected = value == 0 ? 4096 : value;
+      EXPECT_EQ(config.rocks_db.block_cache_size, expected);
+      EXPECT_EQ(output,
+                value == 0 ? "WARNING: 'rocksdb.block_cache_size' is 0; using 4096 MiB. Set a positive value.\n" : "");
+      std::vector<std::string> values;
+      config.Get("rocksdb.block_cache_size", &values);
+      ASSERT_EQ(values.size(), 2);
+      EXPECT_EQ(values[1], std::to_string(expected));
+      EXPECT_FALSE(config.Set(nullptr, "rocksdb.block_cache_size", "0").IsOK());
+      ASSERT_TRUE(config.Rewrite({}).IsOK());
+      Config rewritten;
+      ASSERT_TRUE(rewritten.Load(CLIOptions(path)).IsOK());
+      EXPECT_EQ(rewritten.rocks_db.block_cache_size, expected);
+    }
+  }
+  unlink(path);
+}
+
+TEST(Config, BlockCacheSizeZero) {
+  Config config;
+  config.rocks_db.block_cache_size = 0;
+  config.db_dir = "test_block_cache_size_zero_dir";
+
+  std::error_code ec;
+  std::filesystem::remove_all(config.db_dir, ec);
+  ASSERT_FALSE(ec);
+
+  {
+    auto storage = std::make_unique<engine::Storage>(&config);
+    ASSERT_TRUE(storage->Open().IsOK());
+  }
+
+  std::filesystem::remove_all(config.db_dir, ec);
+  ASSERT_FALSE(ec);
 }
 
 TEST(Config, GetRenameCommand) {

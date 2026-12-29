@@ -138,13 +138,20 @@ Status SetRocksdbCompression(Server *srv, const rocksdb::CompressionType compres
 };
 
 Config::Config() {
+  // The metadata and subkey block cache size configs were replaced by
+  // `rocksdb.block_cache_size` and no longer take effect.
   // The `migrate-type` config was deprecated after removing the `redis-command` migration type,
   // and the server will always migrate slots in the way of the raw key-value.
   // The `migrate-speed` and `migrate-pipeline-size` configs only took effect in the
   // `redis-command` migration type, so they were deprecated as well. Use the
   // `migrate-batch-rate-limit-mb` and `migrate-batch-size-kb` configs to control the
   // migration speed instead.
-  deprecated_fields_ = {"rocksdb.row_cache_size", "migrate-type", "migrate-speed", "migrate-pipeline-size"};
+  deprecated_fields_ = {"rocksdb.row_cache_size",
+                        "rocksdb.metadata_block_cache_size",
+                        "rocksdb.subkey_block_cache_size",
+                        "migrate-type",
+                        "migrate-speed",
+                        "migrate-pipeline-size"};
 
   struct FieldWrapper {
     std::string name;
@@ -300,11 +307,9 @@ Config::Config() {
       {"rocksdb.enable_pipelined_write", true, new YesNoField(&rocks_db.enable_pipelined_write, false)},
       {"rocksdb.stats_dump_period_sec", false, new IntField(&rocks_db.stats_dump_period_sec, 0, 0, INT_MAX)},
       {"rocksdb.cache_index_and_filter_blocks", true, new YesNoField(&rocks_db.cache_index_and_filter_blocks, true)},
-      {"rocksdb.block_cache_size", true, new IntField(&rocks_db.block_cache_size, 0, 0, INT_MAX)},
+      {"rocksdb.block_cache_size", true, new IntField(&rocks_db.block_cache_size, 4096, 0, INT_MAX)},
       {"rocksdb.block_cache_type", true,
        new EnumField<BlockCacheType>(&rocks_db.block_cache_type, cache_types, BlockCacheType::kCacheTypeHCC)},
-      {"rocksdb.subkey_block_cache_size", true, new IntField(&rocks_db.subkey_block_cache_size, 2048, 0, INT_MAX)},
-      {"rocksdb.metadata_block_cache_size", true, new IntField(&rocks_db.metadata_block_cache_size, 2048, 0, INT_MAX)},
       {"rocksdb.share_metadata_and_subkey_block_cache", true,
        new YesNoField(&rocks_db.share_metadata_and_subkey_block_cache, true)},
       {"rocksdb.compaction_readahead_size", false,
@@ -951,22 +956,20 @@ Status Config::parseConfigFromPair(const std::pair<std::string, std::string> &in
   auto iter = fields_.find(field_key);
   if (iter != fields_.end()) {
     auto &field = iter->second;
-    bool should_warn_legacy_block_cache_setting =
-        field->line_number == 0 &&
-        (field_key == "rocksdb.metadata_block_cache_size" || field_key == "rocksdb.subkey_block_cache_size");
     field->line_number = line_number;
     auto s = field->Set(input.second);
     if (!s.IsOK()) return s.Prefixed(fmt::format("failed to set value of field '{}'", field_key));
-    if (should_warn_legacy_block_cache_setting) {
-      std::cout << fmt::format(
-                       "WARNING: '{}' at line {} is deprecated but still works for now. "
-                       "Use 'rocksdb.block_cache_size' instead.",
-                       field_key, line_number)
-                << std::endl;
+    if (field_key == "rocksdb.block_cache_size" && rocks_db.block_cache_size == 0) {
+      std::cout << "WARNING: 'rocksdb.block_cache_size' is 0; using 4096 MiB. Set a positive value." << std::endl;
+      return field->Set("4096");
     }
   } else if (deprecated_fields_.find(field_key) != deprecated_fields_.end()) {
-    std::cout << fmt::format("WARNING: '{}' at line {} is deprecated and does not take effect.", field_key, line_number)
-              << std::endl;
+    std::cout << fmt::format("WARNING: '{}' at line {} is deprecated and does not take effect.", field_key,
+                             line_number);
+    if (field_key == "rocksdb.metadata_block_cache_size" || field_key == "rocksdb.subkey_block_cache_size") {
+      std::cout << " The configured value is ignored; set 'rocksdb.block_cache_size' instead.";
+    }
+    std::cout << std::endl;
   } else {
     std::cout << fmt::format("WARNING: '{}' at line {} is not a valid configuration key.", field_key, line_number)
               << std::endl;

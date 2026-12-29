@@ -138,7 +138,7 @@ class CommandKeys : public Commander {
     if (!s.ok()) {
       return {Status::RedisExecErr, s.ToString()};
     }
-    *output = conn->MultiBulkString(keys);
+    *output = redis::ArrayOfBulkStrings(keys);
     return Status::OK();
   }
 };
@@ -903,7 +903,7 @@ class CommandCommand : public Commander {
         for (const auto &key_index : key_indexes) {
           keys.emplace_back(args_[key_index + 2]);
         }
-        *output = conn->MultiBulkString(keys);
+        *output = redis::ArrayOfBulkStrings(keys);
       } else {
         return {Status::RedisExecErr, "Command subcommand must be one of COUNT, GETKEYS, INFO"};
       }

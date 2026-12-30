@@ -22,6 +22,7 @@
 
 #include "commander.h"
 #include "commands/ttl_util.h"
+#include "common/keyspace_events.h"
 #include "error_constants.h"
 #include "server/redis_reply.h"
 #include "server/server.h"
@@ -198,6 +199,41 @@ class CommandExists : public Commander {
   }
 };
 
+namespace {
+
+// Converts seconds to milliseconds. Returns false if the result does not fit in int64_t.
+bool SecondsToMS(int64_t seconds, int64_t *ms) {
+  if (seconds > INT64_MAX / 1000 || seconds < INT64_MIN / 1000) return false;
+  *ms = seconds * 1000;
+  return true;
+}
+
+// Converts a relative millisecond offset to an absolute time. Returns false if the sum overflows int64_t.
+bool OffsetToAbsoluteMS(int64_t offset_ms, int64_t now_ms, int64_t *expire_ms) {
+  if (offset_ms > INT64_MAX - now_ms) return false;
+  *expire_ms = offset_ms + now_ms;
+  return true;
+}
+
+// Sets an absolute expire time in milliseconds. A time that is not in the future deletes the key immediately, as
+// Redis does, and emits a del keyspace event for the deletion.
+rocksdb::Status ExpireAtOrDelete(engine::Context &ctx, redis::Database &redis, const std::string &ns,
+                                 const rocksdb::Slice &key, int64_t expire_ms, int64_t now_ms) {
+  if (expire_ms > now_ms) return redis.Expire(ctx, key, static_cast<uint64_t>(expire_ms));
+
+  int64_t ttl = 0;
+  auto s = redis.TTL(ctx, key, &ttl);
+  if (!s.ok()) return s;
+  if (ttl == -2) return rocksdb::Status::NotFound();
+
+  s = redis.Del(ctx, key);
+  if (!s.ok()) return s;
+  ctx.AddKeyspaceEventIfEnabled(kNotifyGeneric, "del", ns, key.ToStringView());
+  return rocksdb::Status::OK();
+}
+
+}  // namespace
+
 class CommandExpire : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
@@ -208,7 +244,14 @@ class CommandExpire : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], ttl_ * 1000 + util::GetTimeStampMS());
+    const auto now_ms = static_cast<int64_t>(util::GetTimeStampMS());
+    int64_t offset_ms = 0;
+    int64_t expire_ms = 0;
+    if (!SecondsToMS(ttl_, &offset_ms) || !OffsetToAbsoluteMS(offset_ms, now_ms, &expire_ms)) {
+      return {Status::RedisExecErr, errInvalidExpireTime};
+    }
+
+    auto s = ExpireAtOrDelete(ctx, redis, conn->GetNamespace(), args_[1], expire_ms, now_ms);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -218,20 +261,26 @@ class CommandExpire : public Commander {
   }
 
  private:
-  uint64_t ttl_ = 0;
+  int64_t ttl_ = 0;
 };
 
 class CommandPExpire : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
-    seconds_ = GET_OR_RET(ParseInt<int64_t>(args[2], 10)) + util::GetTimeStampMS();
+    ttl_ms_ = GET_OR_RET(ParseInt<int64_t>(args[2], 10));
     return Status::OK();
   }
 
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], seconds_);
+    const auto now_ms = static_cast<int64_t>(util::GetTimeStampMS());
+    int64_t expire_ms = 0;
+    if (!OffsetToAbsoluteMS(ttl_ms_, now_ms, &expire_ms)) {
+      return {Status::RedisExecErr, errInvalidExpireTime};
+    }
+
+    auto s = ExpireAtOrDelete(ctx, redis, conn->GetNamespace(), args_[1], expire_ms, now_ms);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -241,7 +290,7 @@ class CommandPExpire : public Commander {
   }
 
  private:
-  uint64_t seconds_ = 0;
+  int64_t ttl_ms_ = 0;
 };
 
 class CommandExpireAt : public Commander {
@@ -260,7 +309,13 @@ class CommandExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], timestamp_ * 1000);
+    const auto now_ms = static_cast<int64_t>(util::GetTimeStampMS());
+    int64_t expire_ms = 0;
+    if (!SecondsToMS(timestamp_, &expire_ms)) {
+      return {Status::RedisExecErr, errInvalidExpireTime};
+    }
+
+    auto s = ExpireAtOrDelete(ctx, redis, conn->GetNamespace(), args_[1], expire_ms, now_ms);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -270,7 +325,7 @@ class CommandExpireAt : public Commander {
   }
 
  private:
-  uint64_t timestamp_ = 0;
+  int64_t timestamp_ = 0;
 };
 
 class CommandPExpireAt : public Commander {
@@ -289,7 +344,8 @@ class CommandPExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = redis.Expire(ctx, args_[1], timestamp_);
+    const auto now_ms = static_cast<int64_t>(util::GetTimeStampMS());
+    auto s = ExpireAtOrDelete(ctx, redis, conn->GetNamespace(), args_[1], timestamp_, now_ms);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -299,7 +355,7 @@ class CommandPExpireAt : public Commander {
   }
 
  private:
-  uint64_t timestamp_ = 0;
+  int64_t timestamp_ = 0;
 };
 
 class CommandExpireTime : public Commander {

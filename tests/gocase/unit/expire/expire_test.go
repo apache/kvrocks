@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/apache/kvrocks/tests/gocase/util"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -268,4 +269,105 @@ func TestExpire(t *testing.T) {
 		util.ErrorRegexp(t, rdb.Do(ctx, "expire", "foo", "").Err(), ".*not started as an integer*.")
 	})
 
+}
+
+func TestExpireOverflowAndImmediateDelete(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{"notify-keyspace-events": "KEg"})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	pubsub := rdb.PSubscribe(ctx, "__keyspace@0__:*", "__keyevent@0__:*")
+	defer func() { require.NoError(t, pubsub.Close()) }()
+	for range 2 {
+		msg, err := pubsub.ReceiveTimeout(ctx, 2*time.Second)
+		require.NoError(t, err)
+		require.IsType(t, &redis.Subscription{}, msg)
+	}
+
+	expectDelEvents := func(key string) {
+		t.Helper()
+		msg, err := pubsub.ReceiveTimeout(ctx, 2*time.Second)
+		require.NoError(t, err)
+		m, ok := msg.(*redis.Message)
+		require.Truef(t, ok, "expected *redis.Message, got %T", msg)
+		require.Equal(t, "__keyspace@0__:"+key, m.Channel)
+		require.Equal(t, "del", m.Payload)
+
+		msg, err = pubsub.ReceiveTimeout(ctx, 2*time.Second)
+		require.NoError(t, err)
+		m, ok = msg.(*redis.Message)
+		require.Truef(t, ok, "expected *redis.Message, got %T", msg)
+		require.Equal(t, "__keyevent@0__:del", m.Channel)
+		require.Equal(t, key, m.Payload)
+	}
+
+	expectNoEvents := func() {
+		t.Helper()
+		_, err := pubsub.ReceiveTimeout(ctx, 300*time.Millisecond)
+		require.Error(t, err)
+	}
+
+	t.Run("EXPIREAT rejects a timestamp whose milliseconds overflow", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err())
+		util.ErrorRegexp(t, rdb.Do(ctx, "EXPIREAT", "k", "2305843009213693952").Err(), ".*invalid expire time.*")
+		require.Equal(t, time.Duration(-1), rdb.TTL(ctx, "k").Val())
+		require.Equal(t, "v", rdb.Get(ctx, "k").Val())
+		expectNoEvents()
+	})
+
+	t.Run("EXPIRE rejects INT64_MAX instead of wrapping into the past", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err())
+		util.ErrorRegexp(t, rdb.Do(ctx, "EXPIRE", "k", "9223372036854775807").Err(), ".*invalid expire time.*")
+		require.Equal(t, "v", rdb.Get(ctx, "k").Val())
+		require.Equal(t, time.Duration(-1), rdb.TTL(ctx, "k").Val())
+		expectNoEvents()
+	})
+
+	t.Run("PEXPIRE rejects a sum with the current time that overflows", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err())
+		util.ErrorRegexp(t, rdb.Do(ctx, "PEXPIRE", "k", "9223372036854775807").Err(), ".*invalid expire time.*")
+		require.Equal(t, "v", rdb.Get(ctx, "k").Val())
+		expectNoEvents()
+	})
+
+	t.Run("EXPIRE with 0 deletes the key and publishes del", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err())
+		require.True(t, rdb.Expire(ctx, "k", 0).Val())
+		require.Equal(t, int64(0), rdb.Exists(ctx, "k").Val())
+		expectDelEvents("k")
+	})
+
+	t.Run("past absolute and relative times delete the key and publish del", func(t *testing.T) {
+		cases := []struct {
+			name string
+			args []interface{}
+		}{
+			{"EXPIREAT 0", []interface{}{"EXPIREAT", "k", "0"}},
+			{"EXPIREAT past", []interface{}{"EXPIREAT", "k", "1"}},
+			{"PEXPIREAT past", []interface{}{"PEXPIREAT", "k", "1"}},
+			{"PEXPIRE negative", []interface{}{"PEXPIRE", "k", "-1000"}},
+			{"EXPIRE negative", []interface{}{"EXPIRE", "k", "-1"}},
+		}
+		for _, c := range cases {
+			require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err(), c.name)
+			require.Equal(t, int64(1), rdb.Do(ctx, c.args...).Val(), c.name)
+			require.Equal(t, int64(0), rdb.Exists(ctx, "k").Val(), c.name)
+			expectDelEvents("k")
+		}
+	})
+
+	t.Run("immediate expire on a missing key returns 0 and publishes nothing", func(t *testing.T) {
+		require.False(t, rdb.Expire(ctx, "missing", 0).Val())
+		expectNoEvents()
+	})
+
+	t.Run("future expire keeps the key without publishing", func(t *testing.T) {
+		require.NoError(t, rdb.Set(ctx, "k", "v", 0).Err())
+		require.True(t, rdb.Expire(ctx, "k", 100*time.Second).Val())
+		require.Greater(t, rdb.TTL(ctx, "k").Val(), 90*time.Second)
+		expectNoEvents()
+	})
 }

@@ -47,7 +47,7 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("Add creates filter", func(t *testing.T) {
 		key := "test_cuckoo_filter_add_create"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "item").Val())
 		require.Equal(t, "MBbloomCF", rdb.Type(ctx, key).Val())
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", key, "1000").Err(), "already exists")
 	})
@@ -67,7 +67,7 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("CF.EXISTS existing and absent item", func(t *testing.T) {
 		key := "test_cuckoo_filter_exists_items"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "present").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "present").Val())
 		require.Equal(t, true, rdb.Do(ctx, "cf.exists", key, "present").Val())
 		require.Equal(t, false, rdb.Do(ctx, "cf.exists", key, "absent").Val())
 	})
@@ -75,8 +75,8 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("CF.MEXISTS returns ordered booleans", func(t *testing.T) {
 		key := "test_cuckoo_filter_mexists_ordered"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "alpha").Val())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "gamma").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "alpha").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "gamma").Val())
 		require.Equal(t, []interface{}{true, false, true}, rdb.Do(ctx, "cf.mexists", key, "alpha", "beta", "gamma").Val())
 	})
 
@@ -173,7 +173,7 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("Del missing key", func(t *testing.T) {
 		key := "test_cuckoo_filter_del_missing"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, "item").Val())
+		require.Equal(t, false, rdb.Do(ctx, "cf.del", key, "item").Val())
 	})
 
 	t.Run("Del wrong type", func(t *testing.T) {
@@ -185,19 +185,19 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("Del basic", func(t *testing.T) {
 		key := "test_cuckoo_filter_del_basic"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "item").Val())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "item").Val())
-		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, "item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "item").Val())
+		require.Equal(t, false, rdb.Do(ctx, "cf.del", key, "item").Val())
 	})
 
 	t.Run("Del duplicate item", func(t *testing.T) {
 		key := "test_cuckoo_filter_del_dup"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "same_item").Val())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "same_item").Val())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "same_item").Val())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "same_item").Val())
-		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, "same_item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "same_item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "same_item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "same_item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "same_item").Val())
+		require.Equal(t, false, rdb.Do(ctx, "cf.del", key, "same_item").Val())
 	})
 
 	t.Run("Del duplicates across multiple sub-filters", func(t *testing.T) {
@@ -206,12 +206,12 @@ func TestCuckooFilter(t *testing.T) {
 		// Small capacity with expansion enabled so duplicates span several sub-filters
 		require.NoError(t, rdb.Do(ctx, "cf.reserve", key, "2", "BUCKETSIZE", "1", "MAXITERATIONS", "1", "EXPANSION", "2").Err())
 		for i := 0; i < 20; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "same_item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "same_item").Val())
 		}
 		for i := 0; i < 20; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "same_item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "same_item").Val())
 		}
-		require.Equal(t, int64(0), rdb.Do(ctx, "cf.del", key, "same_item").Val())
+		require.Equal(t, false, rdb.Do(ctx, "cf.del", key, "same_item").Val())
 	})
 
 	t.Run("Add many items", func(t *testing.T) {
@@ -221,7 +221,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 500; i++ {
 			result := rdb.Do(ctx, "cf.add", key, fmt.Sprintf("item_%d", i))
 			require.NoError(t, result.Err())
-			require.Equal(t, int64(1), result.Val())
+			require.Equal(t, true, result.Val())
 		}
 	})
 
@@ -232,7 +232,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			result := rdb.Do(ctx, "cf.add", key, "same_item")
 			require.NoError(t, result.Err())
-			require.Equal(t, int64(1), result.Val())
+			require.Equal(t, true, result.Val())
 		}
 	})
 
@@ -245,7 +245,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			result := rdb.Do(ctx, "cf.add", key, fmt.Sprintf("expand_item_%d", i))
 			require.NoError(t, result.Err())
-			require.Equal(t, int64(1), result.Val())
+			require.Equal(t, true, result.Val())
 		}
 	})
 
@@ -256,7 +256,7 @@ func TestCuckooFilter(t *testing.T) {
 		for i := 0; i < 20; i++ {
 			result := rdb.Do(ctx, "cf.add", key, fmt.Sprintf("expand_item_%d", i))
 			require.NoError(t, result.Err())
-			require.Equal(t, int64(1), result.Val())
+			require.Equal(t, true, result.Val())
 		}
 		require.Equal(t, true, rdb.Do(ctx, "cf.exists", key, "expand_item_0").Val())
 		require.Equal(t, true, rdb.Do(ctx, "cf.exists", key, "expand_item_19").Val())
@@ -300,7 +300,7 @@ func TestCuckooFilter(t *testing.T) {
 		require.NoError(t, rdb.Do(ctx, "cf.reserve", key, "100").Err())
 		result := rdb.Do(ctx, "cf.add", key, "")
 		require.NoError(t, result.Err())
-		require.Equal(t, int64(1), result.Val())
+		require.Equal(t, true, result.Val())
 	})
 
 	t.Run("Add large item", func(t *testing.T) {
@@ -313,7 +313,7 @@ func TestCuckooFilter(t *testing.T) {
 		}
 		result := rdb.Do(ctx, "cf.add", key, string(largeItem))
 		require.NoError(t, result.Err())
-		require.Equal(t, int64(1), result.Val())
+		require.Equal(t, true, result.Val())
 	})
 
 	t.Run("Info of no exists key", func(t *testing.T) {
@@ -397,9 +397,9 @@ func TestCuckooFilter(t *testing.T) {
 		key := "test_cf_info_items_delete"
 		require.NoError(t, rdb.Do(ctx, "cf.reserve", key, "1000").Err())
 		for i := 0; i < 3; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "item").Val())
 		}
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "item").Val())
 		items, err := rdb.Do(ctx, "cf.info", key, "items").Result()
 		require.NoError(t, err)
 		require.Equal(t, map[interface{}]interface{}{
@@ -540,17 +540,17 @@ func TestCuckooFilter(t *testing.T) {
 		// Small capacity with expansion enabled so duplicates span several sub-filters.
 		require.NoError(t, rdb.Do(ctx, "cf.reserve", key, "2", "BUCKETSIZE", "1", "MAXITERATIONS", "1", "EXPANSION", "2").Err())
 		for i := 0; i < 20; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "same_item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "same_item").Val())
 		}
 		require.Equal(t, int64(20), rdb.Do(ctx, "cf.count", key, "same_item").Val())
 
 		for i := 0; i < 7; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "same_item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "same_item").Val())
 		}
 		require.Equal(t, int64(13), rdb.Do(ctx, "cf.count", key, "same_item").Val())
 
 		for i := 0; i < 13; i++ {
-			require.Equal(t, int64(1), rdb.Do(ctx, "cf.del", key, "same_item").Val())
+			require.Equal(t, true, rdb.Do(ctx, "cf.del", key, "same_item").Val())
 		}
 		require.Equal(t, int64(0), rdb.Do(ctx, "cf.count", key, "same_item").Val())
 	})
@@ -559,7 +559,7 @@ func TestCuckooFilter(t *testing.T) {
 		key := "test_cuckoo_filter_count_empty_item"
 		require.NoError(t, rdb.Del(ctx, key).Err())
 		require.NoError(t, rdb.Do(ctx, "cf.reserve", key, "100").Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "").Val())
 		require.Equal(t, int64(1), rdb.Do(ctx, "cf.count", key, "").Val())
 		require.Equal(t, int64(0), rdb.Do(ctx, "cf.count", key, "item").Val())
 	})
@@ -604,7 +604,7 @@ func TestCuckooFilter(t *testing.T) {
 	t.Run("CF.ADDNX after CF.ADD returns 0", func(t *testing.T) {
 		key := "test_cuckoo_filter_addnx_after_add"
 		require.NoError(t, rdb.Del(ctx, key).Err())
-		require.Equal(t, int64(1), rdb.Do(ctx, "cf.add", key, "item").Val())
+		require.Equal(t, true, rdb.Do(ctx, "cf.add", key, "item").Val())
 		require.Equal(t, false, rdb.Do(ctx, "cf.addnx", key, "item").Val())
 	})
 

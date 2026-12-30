@@ -35,10 +35,11 @@ Status CuckooFilterCommandStatus(const rocksdb::Status &status) {
   if (status.IsNotFound()) {
     return {Status::RedisExecErr, "Not found"};
   }
-  if (status.IsAborted() || status.IsInvalidArgument()) {
+  const char *msg = status.getState();
+  if ((status.IsAborted() || status.IsInvalidArgument()) && status.subcode() == rocksdb::Status::kNone &&
+      msg != nullptr && msg[0] != '\0') {
     // Report only the message, without RocksDB's "Operation aborted: " / "Invalid argument: " prefix.
-    const char *msg = status.getState();
-    return {Status::RedisExecErr, msg ? msg : status.ToString()};
+    return {Status::RedisExecErr, msg};
   }
   return {Status::RedisExecErr, status.ToString()};
 }

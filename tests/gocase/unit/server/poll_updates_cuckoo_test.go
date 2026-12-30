@@ -37,9 +37,9 @@ func TestPollUpdates_CuckooFilterWithTTL(t *testing.T) {
 	defer func() { require.NoError(t, rdb.Close()) }()
 
 	const key = "cf-with-ttl"
-	require.Equal(t, int64(1), rdb.Do(ctx, "CF.ADD", key, "item1").Val())
+	require.Equal(t, true, rdb.Do(ctx, "CF.ADD", key, "item1").Val())
 	require.NoError(t, rdb.Expire(ctx, key, time.Hour).Err())
-	require.Equal(t, int64(1), rdb.Do(ctx, "CF.ADD", key, "item2").Val())
+	require.Equal(t, true, rdb.Do(ctx, "CF.ADD", key, "item2").Val())
 
 	// Writing a cuckoo filter while its key has a TTL must not break WAL extraction.
 	result, err := rdb.Do(ctx, "POLLUPDATES", 0, "MAX", 100, "FORMAT", "RESP").Result()

@@ -28,6 +28,10 @@ var cliPath = flag.String("cliPath", "redis-cli", "path to redis-cli")
 var tlsEnable = flag.Bool("tlsEnable", false, "enable TLS-related test cases")
 var luaJITEnable = flag.Bool("luaJITEnable", true, "enable LuaJIT-specific test cases")
 
+func BinPath() string {
+	return *binPath
+}
+
 func CLIPath() string {
 	return *cliPath
 }

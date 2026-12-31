@@ -124,8 +124,12 @@ static Status InitSpdlog(const Config &config) {
     } else if (util::EqualICase(dir, "stderr")) {
       sinks.push_back(std::make_shared<spdlog::sinks::stderr_color_sink_mt>());
     } else {
-      sinks.push_back(
-          std::make_shared<spdlog::sinks::daily_file_sink_mt>(dir + "/kvrocks.log", 0, 0, false, retention_days));
+      try {
+        sinks.push_back(
+            std::make_shared<spdlog::sinks::daily_file_sink_mt>(dir + "/kvrocks.log", 0, 0, false, retention_days));
+      } catch (const spdlog::spdlog_ex &e) {
+        return {Status::NotOK, e.what()};
+      }
     }
 
     sinks.back()->set_level(level);

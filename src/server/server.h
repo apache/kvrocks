@@ -370,6 +370,7 @@ class Server {
 
   // CLIENT PAUSE / CLIENT UNPAUSE
   void PauseConns(uint64_t end_time_ms, PauseMode mode);
+  static bool ShouldPauseCmdInWriteMode(const std::string &cmd_name, uint64_t cmd_flags);
   // Returns true if the connection was suspended (caller must stop processing further commands).
   bool PauseConnIfNeeded(redis::Connection *conn, const std::string &cmd_name, uint64_t cmd_flags);
   void UnpauseConns();

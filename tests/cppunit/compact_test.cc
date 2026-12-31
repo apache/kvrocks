@@ -19,6 +19,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <rocksdb/sst_file_writer.h>
+#include <rocksdb/system_clock.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -29,8 +31,10 @@
 #include "search/index_info.h"
 #include "search/indexer.h"
 #include "storage/compact_filter.h"
+#include "storage/compaction_checker.h"
 #include "storage/redis_metadata.h"
 #include "storage/storage.h"
+#include "storage/table_properties_collector.h"
 #include "test_base.h"
 #include "time_util.h"
 #include "types/redis_hash.h"
@@ -130,6 +134,66 @@ class CompactHashFieldExpirationTest : public ::testing::Test {
 };
 
 }  // namespace
+
+TEST_F(TestBase, CompactionCheckerDoesNotCombinePartialRanges) {
+  struct OldClock : rocksdb::SystemClockWrapper {
+    OldClock() : SystemClockWrapper(rocksdb::Env::Default()->GetSystemClock()) {}
+    const char *Name() const override { return "OldClock"; }
+    rocksdb::Status GetCurrentTime(int64_t *time) override {
+      *time = util::GetTimeStamp() - 7200;
+      return rocksdb::Status::OK();
+    }
+  };
+  struct WriterEnv : rocksdb::EnvWrapper {
+    WriterEnv() : EnvWrapper(rocksdb::Env::Default()) { system_clock_ = std::make_shared<OldClock>(); }
+  } env;
+
+  // Each SST has only one bound. Reusing the other bound selects [a, z] in either iteration order.
+  struct PartialRange : CompactOnExpiredCollector {
+    PartialRange() : CompactOnExpiredCollector("pubsub", 1.0) {}
+    rocksdb::Status Finish(rocksdb::UserCollectedProperties *props) override {
+      auto status = CompactOnExpiredCollector::Finish(props);
+      props->erase(props->at("start_key") == "a" ? "stop_key" : "start_key");
+      return status;
+    }
+  };
+  struct Factory : rocksdb::TablePropertiesCollectorFactory {
+    const char *Name() const override { return "PartialRange"; }
+    rocksdb::TablePropertiesCollector *CreateTablePropertiesCollector(Context) override { return new PartialRange; }
+  };
+
+  auto *db = storage_->GetDB();
+  auto cf = engine::ColumnFamilyConfigs::PubSubColumnFamily();
+  auto *handle = storage_->GetCFHandle(cf.Id());
+  auto options = db->GetOptions(handle);
+  options.env = &env;
+  options.table_properties_collector_factories = {std::make_shared<Factory>()};
+  std::vector<std::string> paths;
+  for (const auto *key : {"a", "z"}) {
+    paths.push_back(config_.db_dir + "/" + key + ".sst");
+    rocksdb::SstFileWriter writer(rocksdb::EnvOptions(), options, handle);
+    ASSERT_TRUE(writer.Open(paths.back()).ok());
+    ASSERT_TRUE(writer.Delete(key).ok());
+    ASSERT_TRUE(writer.Finish().ok());
+  }
+  ASSERT_TRUE(db->IngestExternalFile(handle, paths, rocksdb::IngestExternalFileOptions()).ok());
+
+  rocksdb::TablePropertiesCollection tables;
+  ASSERT_TRUE(db->GetPropertiesOfAllTables(handle, &tables).ok());
+  ASSERT_EQ(2U, tables.size());
+  const auto cutoff = static_cast<uint64_t>(util::GetTimeStamp() - 3600);
+  for (const auto &[filename, table] : tables) {
+    ASSERT_GT(table->file_creation_time, 0U) << filename;
+    ASSERT_LT(table->file_creation_time, cutoff) << filename;
+  }
+
+  // CompactRange would flush the overlapping memtable.
+  ASSERT_TRUE(db->Put(rocksdb::WriteOptions(), handle, "m", "value").ok());
+  CompactionChecker(storage_.get()).PickCompactionFilesForCf(cf);
+  uint64_t entries = 0;
+  ASSERT_TRUE(db->GetIntProperty(handle, rocksdb::DB::Properties::kNumEntriesActiveMemTable, &entries));
+  EXPECT_EQ(1, entries);
+}
 
 TEST(Compact, Filter) {
   Config config;

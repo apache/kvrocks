@@ -64,8 +64,7 @@ void CompactionChecker::PickCompactionFilesForCf(const engine::ColumnFamilyConfi
 
   std::string best_filename;
   double best_delete_ratio = 0;
-  int64_t total_keys = 0, deleted_keys = 0;
-  rocksdb::Slice start_key, stop_key, best_start_key, best_stop_key;
+  rocksdb::Slice best_start_key, best_stop_key;
   for (const auto &iter : props) {
     if (max_files_to_compact == 0) return;
 
@@ -80,6 +79,9 @@ void CompactionChecker::PickCompactionFilesForCf(const engine::ColumnFamilyConfi
       }
     }
 
+    // Zero is valid for deleted_keys, so use -1 to distinguish a missing or malformed count.
+    int64_t total_keys = 0, deleted_keys = -1;
+    rocksdb::Slice start_key, stop_key;
     for (const auto &property_iter : iter.second->user_collected_properties) {
       if (property_iter.first == "total_keys") {
         auto parse_result = ParseInt<int64_t>(property_iter.second, 10);
@@ -105,7 +107,7 @@ void CompactionChecker::PickCompactionFilesForCf(const engine::ColumnFamilyConfi
       }
     }
 
-    if (start_key.empty() || stop_key.empty()) continue;
+    if (total_keys <= 0 || deleted_keys < 0 || start_key.empty() || stop_key.empty()) continue;
     double delete_ratio = static_cast<double>(deleted_keys) / static_cast<double>(total_keys);
 
     // pick the file according to force compact policy
@@ -123,13 +125,11 @@ void CompactionChecker::PickCompactionFilesForCf(const engine::ColumnFamilyConfi
     if (file_creation_time > static_cast<uint64_t>(now - 3600)) continue;
 
     // pick the file which has highest delete ratio
-    if (total_keys != 0 && delete_ratio > best_delete_ratio) {
+    if (delete_ratio > best_delete_ratio) {
       best_delete_ratio = delete_ratio;
       best_filename = iter.first;
       best_start_key = start_key;
-      start_key.clear();
       best_stop_key = stop_key;
-      stop_key.clear();
     }
   }
   if (best_delete_ratio > 0.1 && !best_start_key.empty() && !best_stop_key.empty()) {

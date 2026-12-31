@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/apache/kvrocks/tests/gocase/util"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/slices"
 )
@@ -184,14 +185,22 @@ func TestKeyspace(t *testing.T) {
 
 	t.Run("RANDOMKEY against empty DB", func(t *testing.T) {
 		rdb.FlushDB(ctx)
-		require.Equal(t, "", rdb.RandomKey(ctx).Val())
+		require.ErrorIs(t, rdb.RandomKey(ctx).Err(), redis.Nil)
 	})
 
 	t.Run("RANDOMKEY regression 1", func(t *testing.T) {
 		rdb.FlushDB(ctx)
 		require.NoError(t, rdb.Set(ctx, "x", 10, 0).Err())
 		require.EqualValues(t, 1, rdb.Del(ctx, "x").Val())
-		require.Equal(t, "", rdb.RandomKey(ctx).Val())
+		require.ErrorIs(t, rdb.RandomKey(ctx).Err(), redis.Nil)
+	})
+
+	t.Run("RANDOMKEY returns a key whose name is the empty string", func(t *testing.T) {
+		rdb.FlushDB(ctx)
+		require.NoError(t, rdb.Set(ctx, "", "v", 0).Err())
+		key, err := rdb.RandomKey(ctx).Result()
+		require.NoError(t, err)
+		require.Equal(t, "", key)
 	})
 
 	t.Run("KEYS * two times with long key - RedisGithub issue #1208", func(t *testing.T) {

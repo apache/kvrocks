@@ -470,10 +470,11 @@ rocksdb::Status Database::RandomKey(engine::Context &ctx, const std::string &cur
       return s;
     }
   }
-  if (!keys.empty()) {
-    unsigned int seed = util::GetTimeStamp();
-    *key = keys.at(rand_r(&seed) % keys.size());
+  if (keys.empty()) {
+    return rocksdb::Status::NotFound();
   }
+  unsigned int seed = util::GetTimeStamp();
+  *key = keys.at(rand_r(&seed) % keys.size());
   return rocksdb::Status::OK();
 }
 

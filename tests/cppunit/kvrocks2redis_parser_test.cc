@@ -23,23 +23,54 @@
 #include "kvrocks2redis/parser.h"
 #include "server/redis_reply.h"
 #include "test_base.h"
+#include "types/json.h"
+#include "types/redis_json.h"
 
 class RecordingWriter : public Writer {
  public:
   RecordingWriter() : Writer(nullptr) {}
   Status Write(const std::string &ns, const std::vector<std::string> &aofs) override {
-    if (fail) return {Status::NotOK, "test writer failure"};
+    if (fail || writes++ == fail_after) return {Status::NotOK, "test writer failure"};
     auto &output = commands[ns];
     output.insert(output.end(), aofs.begin(), aofs.end());
     return Status::OK();
   }
   std::map<std::string, std::vector<std::string>> commands;
   bool fail = false;
+  int fail_after = -1;
+  int writes = 0;
+};
+
+class TestableParser : public Parser {
+ public:
+  using Parser::parseJsonKV;
+  using Parser::Parser;
 };
 
 class Kvrocks2RedisParserTest : public TestFixture, public ::testing::TestWithParam<std::tuple<bool, bool>> {
  protected:
   void SetUp() override { config_.slot_id_encoded = std::get<0>(GetParam()); }
+
+  static std::string jsonStorageValue(JsonStorageFormat format, const std::string &payload, uint64_t expire) {
+    JsonMetadata metadata;
+    metadata.flags = kRedisJson | (std::get<1>(GetParam()) ? METADATA_64BIT_ENCODING_MASK : 0);
+    metadata.format = format;
+    metadata.expire = expire;
+    std::string bytes;
+    metadata.Encode(&bytes);
+    bytes += payload;
+    return bytes;
+  }
+
+  void putJson(const std::string &ns, const std::string &key, JsonStorageFormat format, const std::string &payload,
+               uint64_t expire = 0) {
+    auto bytes = jsonStorageValue(format, payload, expire);
+    auto ns_key = ComposeNamespaceKey(ns, key, storage_->IsSlotIdEncoded());
+    ASSERT_TRUE(
+        storage_->GetDB()
+            ->Put(storage_->DefaultWriteOptions(), storage_->GetCFHandle(ColumnFamilyID::Metadata), ns_key, bytes)
+            .ok());
+  }
 
   using Field = std::tuple<std::string, std::string, uint64_t>;
   void putHash(const std::string &ns, const std::string &key, HashSubkeyEncodingMode mode,
@@ -153,6 +184,153 @@ TEST_P(Kvrocks2RedisParserTest, InvalidHashDataAndWriterErrorsAreNotIgnored) {
   ASSERT_TRUE(storage_->GetDB()->Put(storage_->DefaultWriteOptions(), cf, ns_key, metadata).ok());
   EXPECT_FALSE(parser.ParseFullDB().IsOK());
   EXPECT_TRUE(writer.commands.empty());
+}
+
+TEST_P(Kvrocks2RedisParserTest, FullJsonExportPreservesValuesAndAbsoluteExpiration) {
+  const uint64_t expire = 4000000000123ULL;
+  const std::vector<std::string> values = {R"({"array":[1,true,null,{"text":"hello\u0000世界"}],"number":-1.25})",
+                                           R"(["a",{},[]])",
+                                           R"("text\u0000value")",
+                                           "42",
+                                           "-1.25",
+                                           "true",
+                                           "false",
+                                           "null",
+                                           "{}",
+                                           "[]"};
+  std::map<std::string, std::vector<std::string>> expected;
+  for (auto format : {JsonStorageFormat::JSON, JsonStorageFormat::CBOR}) {
+    auto ns = format == JsonStorageFormat::JSON ? "json" : "cbor";
+    for (size_t i = 0; i < values.size(); ++i) {
+      auto value = JsonValue::FromString(values[i]);
+      ASSERT_TRUE(value.IsOK());
+      auto payload = format == JsonStorageFormat::JSON ? value->Dump() : value->DumpCBOR();
+      ASSERT_TRUE(payload.IsOK());
+      auto key = "key{json}:" + std::to_string(i);
+      putJson(ns, key, format, *payload, i == 0 ? expire : 0);
+      expected[ns].emplace_back(redis::ArrayOfBulkStrings({"JSON.SET", key, "$", *value->Dump()}));
+      if (i == 0) {
+        auto stored_expire = std::get<1>(GetParam()) ? expire : Metadata::ExpireMsToS(expire) * 1000;
+        expected[ns].emplace_back(redis::ArrayOfBulkStrings({"PEXPIREAT", key, std::to_string(stored_expire)}));
+      }
+    }
+    putJson(ns, "expired", format, "invalid expired payload", 1);
+  }
+
+  for (auto format : {JsonStorageFormat::JSON, JsonStorageFormat::CBOR}) {
+    config_.json_storage_format = format;
+    RecordingWriter writer;
+    Parser parser(storage_.get(), &writer);
+    ASSERT_TRUE(parser.ParseFullDB().IsOK());
+    EXPECT_EQ(writer.commands, expected);
+  }
+}
+
+TEST_P(Kvrocks2RedisParserTest, FullJsonExportPropagatesWriterErrors) {
+  putJson("ns", "json", JsonStorageFormat::JSON, R"({"a":1})", 4000000000123ULL);
+  for (int fail_after : {0, 1}) {
+    RecordingWriter writer;
+    writer.fail_after = fail_after;
+    Parser parser(storage_.get(), &writer);
+    auto status = parser.ParseFullDB();
+    EXPECT_FALSE(status.IsOK());
+    EXPECT_NE(status.Msg().find("test writer failure"), std::string::npos);
+  }
+}
+
+TEST_P(Kvrocks2RedisParserTest, FullJsonExportRejectsInvalidPayloads) {
+  for (const auto &[format, payload] :
+       std::vector<std::pair<JsonStorageFormat, std::string>>{{JsonStorageFormat::JSON, "{"},
+                                                              {JsonStorageFormat::CBOR, std::string(1, '\x9f')},
+                                                              {static_cast<JsonStorageFormat>(255), "{}"}}) {
+    putJson("ns", "json", format, payload);
+    RecordingWriter writer;
+    Parser parser(storage_.get(), &writer);
+    EXPECT_FALSE(parser.ParseFullDB().IsOK());
+    EXPECT_TRUE(writer.commands.empty());
+  }
+}
+
+TEST_P(Kvrocks2RedisParserTest, JsonDecodingAfterExpirationDoesNotAbortExport) {
+  // The scan accepts a JSON key while it is still alive, but its TTL can elapse
+  // before the payload is decoded. Decoding must not re-check the wall clock
+  // and abort the export with NotFound: emitting JSON.SET + PEXPIREAT lets the
+  // destination expire the key, exactly like parseSimpleKV. Calling the decode
+  // stage directly makes that window deterministic.
+  const uint64_t expire = 1000;  // Long past by the time decoding runs.
+  const std::string payload = R"({"key":"value"})";
+  const std::string key = "key{json}";
+  auto ns_key = ComposeNamespaceKey("ns", key, storage_->IsSlotIdEncoded());
+  auto value = jsonStorageValue(JsonStorageFormat::JSON, payload, expire);
+
+  RecordingWriter writer;
+  TestableParser parser(storage_.get(), &writer);
+  auto status = parser.parseJsonKV(ns_key, value, expire);
+  ASSERT_TRUE(status.IsOK()) << status.Msg();
+  auto stored_expire = std::get<1>(GetParam()) ? expire : Metadata::ExpireMsToS(expire) * 1000;
+  const std::vector<std::string> expected = {
+      redis::ArrayOfBulkStrings({"JSON.SET", key, "$", payload}),
+      redis::ArrayOfBulkStrings({"PEXPIREAT", key, std::to_string(stored_expire)})};
+  EXPECT_EQ(writer.commands.at("ns"), expected);
+
+  // The same expired key is skipped by the scan itself without aborting it, and
+  // keys after it are still exported.
+  putJson("ns", key, JsonStorageFormat::JSON, payload, expire);
+  putJson("ns", "later{json}", JsonStorageFormat::JSON, payload);
+  RecordingWriter scan_writer;
+  Parser scan_parser(storage_.get(), &scan_writer);
+  ASSERT_TRUE(scan_parser.ParseFullDB().IsOK());
+  EXPECT_EQ(scan_writer.commands.at("ns"),
+            (std::vector<std::string>{redis::ArrayOfBulkStrings({"JSON.SET", "later{json}", "$", payload})}));
+}
+
+TEST_P(Kvrocks2RedisParserTest, JsonSetWritesAreExportedForBothStorageFormats) {
+  const std::vector<std::string> values = {R"({"a":[1,true,null],"b":"text"})", R"([1,{"nested":{}}])", "42"};
+  for (auto format : {JsonStorageFormat::JSON, JsonStorageFormat::CBOR}) {
+    config_.json_storage_format = format;
+    auto ns = format == JsonStorageFormat::JSON ? "json" : "cbor";
+    redis::Json json(storage_.get(), ns);
+    std::vector<std::string> expected;
+    for (size_t i = 0; i < values.size(); ++i) {
+      auto key = "key{json}:" + std::to_string(i);
+      ASSERT_TRUE(json.Set(*ctx_, key, "$", values[i]).ok());
+      auto value = JsonValue::FromString(values[i]);
+      ASSERT_TRUE(value.IsOK());
+      auto dumped = value->Dump();
+      ASSERT_TRUE(dumped.IsOK());
+      expected.emplace_back(redis::ArrayOfBulkStrings({"JSON.SET", key, "$", *dumped}));
+    }
+
+    RecordingWriter writer;
+    Parser parser(storage_.get(), &writer);
+    ASSERT_TRUE(parser.ParseFullDB().IsOK());
+    EXPECT_EQ(writer.commands.at(ns), expected);
+  }
+}
+
+TEST_P(Kvrocks2RedisParserTest, FullJsonExportAllowsNestingBeyondReaderDefault) {
+  const size_t depth = JsonValue::default_max_nesting_depth + 64;
+  std::string document(depth, '[');
+  document += "1";
+  document.append(depth, ']');
+
+  for (auto format : {JsonStorageFormat::JSON, JsonStorageFormat::CBOR}) {
+    config_.json_storage_format = format;
+    // The source instance persists the document under its own configured limit.
+    config_.json_max_nesting_depth = static_cast<int>(depth) * 2;
+    auto ns = format == JsonStorageFormat::JSON ? "json" : "cbor";
+    redis::Json json(storage_.get(), ns);
+    const std::string key = "deep{json}";
+    ASSERT_TRUE(json.Set(*ctx_, key, "$", document).ok());
+
+    // kvrocks2redis exports with a default Config, not the source settings.
+    config_.json_max_nesting_depth = static_cast<int>(JsonValue::default_max_nesting_depth);
+    RecordingWriter writer;
+    Parser parser(storage_.get(), &writer);
+    ASSERT_TRUE(parser.ParseFullDB().IsOK()) << static_cast<int>(format);
+    EXPECT_EQ(writer.commands.at(ns),
+              std::vector<std::string>{redis::ArrayOfBulkStrings({"JSON.SET", key, "$", document})});
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(Encodings, Kvrocks2RedisParserTest, ::testing::Combine(::testing::Bool(), ::testing::Bool()));

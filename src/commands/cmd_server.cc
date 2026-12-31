@@ -1078,6 +1078,11 @@ class CommandRandomKey : public Commander {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
     auto s = redis.RandomKey(ctx, cursor, &key);
+    if (s.IsNotFound()) {
+      srv->SetLastRandomKeyCursor("");
+      *output = conn->NilString();
+      return Status::OK();
+    }
     if (!s.ok()) {
       return {Status::RedisExecErr, s.ToString()};
     }

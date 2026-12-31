@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "common/encoding.h"
@@ -45,4 +46,19 @@ TEST(BitfieldUtil, Get) {
       }
     }
   }
+}
+
+TEST(BitfieldUtil, GetSignedBitfield) {
+  for (int64_t expected : {int64_t{-5000}, int64_t{-1}, std::numeric_limits<int64_t>::min(), int64_t{5000},
+                           std::numeric_limits<int64_t>::max()}) {
+    ArrayBitfieldBitmap bitfield(0);
+    ASSERT_TRUE(bitfield.SetBitfield(0, 64, static_cast<uint64_t>(expected)).IsOK());
+    EXPECT_EQ(expected, bitfield.GetSignedBitfield(0, 64).GetValue());
+  }
+
+  ArrayBitfieldBitmap bitfield(0);
+  ASSERT_TRUE(bitfield.SetBitfield(0, 64, static_cast<uint64_t>(int64_t{-5000})).IsOK());
+  EXPECT_EQ(-5000, bitfield.GetSignedBitfield(1, 63).GetValue());
+  EXPECT_EQ(-5000, bitfield.GetSignedBitfield(48, 16).GetValue());
+  EXPECT_EQ(-1, bitfield.GetSignedBitfield(0, 8).GetValue());
 }

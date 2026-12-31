@@ -657,6 +657,42 @@ func TestBitmap(t *testing.T) {
 		require.EqualValues(t, 0, rdb.GetBit(ctx, k, 8196).Val())
 	})
 
+	t.Run("BITFIELD INCRBY WRAP on signed encodings wider than 31 bits", func(t *testing.T) {
+		t.Parallel()
+		p := util.KeyPrefix(t)
+
+		cases := []struct {
+			encoding string
+			maxVal   int64
+			minVal   int64
+		}{
+			{"i32", 2147483647, -2147483648},
+			{"i33", 4294967295, -4294967296},
+			{"i40", 549755813887, -549755813888},
+			{"i48", 140737488355327, -140737488355328},
+			{"i63", 4611686018427387903, -4611686018427387904},
+		}
+
+		for _, tc := range cases {
+			for _, backing := range []string{"bitmap", "string"} {
+				k := p + tc.encoding + "_" + backing
+				if backing == "string" {
+					require.NoError(t, rdb.Set(ctx, k, "", 0).Err())
+				}
+
+				res := rdb.BitField(ctx, k,
+					"SET", tc.encoding, 0, tc.maxVal,
+					"INCRBY", tc.encoding, 0, 1,
+					"GET", tc.encoding, 0,
+					"INCRBY", tc.encoding, 0, -1,
+					"GET", tc.encoding, 0,
+				)
+				require.NoError(t, res.Err())
+				require.EqualValues(t, []int64{0, tc.minVal, tc.minVal, tc.maxVal, tc.maxVal}, res.Val())
+			}
+		}
+	})
+
 	t.Run("BITPOS BIT option check", func(t *testing.T) {
 		t.Parallel()
 		p := util.KeyPrefix(t)

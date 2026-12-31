@@ -22,7 +22,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "common/encoding.h"
@@ -43,6 +46,39 @@ TEST(BitfieldUtil, Get) {
       } else {
         EXPECT_EQ(0, memcmp(&value, little_endian_bitmap.data(), bits / 8));
       }
+    }
+  }
+}
+
+TEST(BitfieldUtil, SignedWrapOverflow) {
+  auto run_op = [](BitfieldOperation::Type type, uint8_t bits, int64_t old_value, int64_t op_value) {
+    BitfieldOperation op;
+    op.type = type;
+    op.overflow = BitfieldOverflowBehavior::kWrap;
+    op.encoding = BitfieldEncoding::Create(BitfieldEncoding::Type::kSigned, bits).GetValue();
+    op.offset = 0;
+    op.value = op_value;
+
+    uint64_t new_value = 0;
+    auto res = BitfieldOp(op, static_cast<uint64_t>(old_value), &new_value);
+    EXPECT_TRUE(res.IsOK());
+    EXPECT_TRUE(res.GetValue());
+    return CastToSignedWithoutBitChanges(new_value);
+  };
+
+  constexpr uint8_t widths[] = {1, 8, 32, 33, 40, 48, 63, 64};
+  for (uint8_t bits : widths) {
+    int64_t max = bits == 64 ? std::numeric_limits<int64_t>::max() : (int64_t{1} << (bits - 1)) - 1;
+    int64_t min = -max - 1;
+
+    EXPECT_EQ(min, run_op(BitfieldOperation::Type::kIncrBy, bits, max, 1)) << "bits=" << static_cast<int>(bits);
+    EXPECT_EQ(max, run_op(BitfieldOperation::Type::kIncrBy, bits, min, -1)) << "bits=" << static_cast<int>(bits);
+
+    if (bits < 64) {
+      EXPECT_EQ(min, run_op(BitfieldOperation::Type::kSet, bits, 0, max + 1)) << "bits=" << static_cast<int>(bits);
+      EXPECT_EQ(max, run_op(BitfieldOperation::Type::kSet, bits, 0, min - 1)) << "bits=" << static_cast<int>(bits);
+      EXPECT_EQ(0, run_op(BitfieldOperation::Type::kSet, bits, 0, std::numeric_limits<int64_t>::min()))
+          << "bits=" << static_cast<int>(bits);
     }
   }
 }

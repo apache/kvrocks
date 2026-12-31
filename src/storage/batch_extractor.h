@@ -33,8 +33,12 @@
 // An extractor to extract update from raw write batch
 class WriteBatchExtractor : public rocksdb::WriteBatch::Handler {
  public:
-  explicit WriteBatchExtractor(bool is_slot_id_encoded, int slot = -1, bool to_redis = false)
-      : is_slot_id_encoded_(is_slot_id_encoded), slot_range_(slot, slot), to_redis_(to_redis) {}
+  explicit WriteBatchExtractor(bool is_slot_id_encoded, int slot = -1, bool to_redis = false,
+                               const std::vector<std::string> *flush_all_targets = nullptr)
+      : is_slot_id_encoded_(is_slot_id_encoded),
+        slot_range_(slot, slot),
+        to_redis_(to_redis),
+        flush_all_targets_(flush_all_targets) {}
   explicit WriteBatchExtractor(bool is_slot_id_encoded, const SlotRange &slot_range, bool to_redis = false)
       : is_slot_id_encoded_(is_slot_id_encoded), slot_range_(slot_range), to_redis_(to_redis) {}
 
@@ -54,4 +58,5 @@ class WriteBatchExtractor : public rocksdb::WriteBatch::Handler {
   bool is_slot_id_encoded_ = false;
   SlotRange slot_range_;
   bool to_redis_;
+  const std::vector<std::string> *flush_all_targets_ = nullptr;
 };

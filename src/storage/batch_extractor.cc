@@ -20,7 +20,11 @@
 
 #include "batch_extractor.h"
 
+#include <cstdint>
+#include <tuple>
+
 #include "cluster/redis_slot.h"
+#include "common/encoding.h"
 #include "logging.h"
 #include "parse_util.h"
 #include "server/redis_reply.h"
@@ -34,11 +38,31 @@ void WriteBatchExtractor::LogData(const rocksdb::Slice &blob) {
     if (server_log.Decode(blob).IsOK()) {
       // We don't handle server log currently
     }
-  } else {
-    // Redis type log data
-    if (auto s = log_data_.Decode(blob); !s.IsOK()) {
-      WARN("Failed to decode Redis type log: {}", s.Msg());
+    return;
+  }
+
+  if (auto s = log_data_.Decode(blob); !s.IsOK()) {
+    WARN("Failed to decode Redis type log: {}", s.Msg());
+    return;
+  }
+
+  if (log_data_.GetRedisType() != kRedisNone) {
+    return;
+  }
+
+  auto &args = *log_data_.GetArguments();
+
+  if (args.size() == 2 && args[0] == std::to_string(kRedisCmdFlushDB)) {
+    auto &ns = args[1];
+    resp_commands_[ns].emplace_back(redis::ArrayOfBulkStrings({"FLUSHDB"}));
+    return;
+  }
+
+  if (args.size() == 1 && args[0] == std::to_string(kRedisCmdFlushAll) && flush_all_targets_) {
+    for (const auto &ns : *flush_all_targets_) {
+      resp_commands_[ns].emplace_back(redis::ArrayOfBulkStrings({"FLUSHDB"}));
     }
+    return;
   }
 }
 

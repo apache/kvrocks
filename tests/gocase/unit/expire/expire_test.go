@@ -269,3 +269,66 @@ func TestExpire(t *testing.T) {
 	})
 
 }
+
+func TestExpireWriteErrors(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	require.NoError(t, rdb.Set(ctx, "foo", "bar", 0).Err())
+	require.NoError(t, rdb.ConfigSet(ctx, "rocksdb.write_options.write_batch_max_bytes", "10").Err())
+	writeErr := "ERR Operation aborted: Memory limit reached"
+
+	t.Run("EXPIRE reports storage write errors", func(t *testing.T) {
+		require.EqualError(t, rdb.Expire(ctx, "foo", time.Hour).Err(), writeErr)
+		require.EqualValues(t, -1, rdb.TTL(ctx, "foo").Val())
+	})
+
+	t.Run("PEXPIRE reports storage write errors", func(t *testing.T) {
+		require.EqualError(t, rdb.PExpire(ctx, "foo", time.Hour).Err(), writeErr)
+		require.EqualValues(t, -1, rdb.TTL(ctx, "foo").Val())
+	})
+
+	t.Run("EXPIREAT reports storage write errors", func(t *testing.T) {
+		require.EqualError(t, rdb.ExpireAt(ctx, "foo", time.Now().Add(time.Hour)).Err(), writeErr)
+		require.EqualValues(t, -1, rdb.TTL(ctx, "foo").Val())
+	})
+
+	t.Run("PEXPIREAT reports storage write errors", func(t *testing.T) {
+		require.EqualError(t, rdb.PExpireAt(ctx, "foo", time.Now().Add(time.Hour)).Err(), writeErr)
+		require.EqualValues(t, -1, rdb.TTL(ctx, "foo").Val())
+	})
+
+	t.Run("missing keys still return zero", func(t *testing.T) {
+		require.NoError(t, rdb.Expire(ctx, "missing", time.Hour).Err())
+		require.False(t, rdb.Expire(ctx, "missing", time.Hour).Val())
+	})
+
+	t.Run("EXEC reports expiration storage write errors", func(t *testing.T) {
+		require.NoError(t, rdb.Do(ctx, "MULTI").Err())
+		require.NoError(t, rdb.Do(ctx, "EXPIRE", "foo", 100).Err())
+		result, err := rdb.Do(ctx, "EXEC").Result()
+		require.NoError(t, err)
+		replies, ok := result.([]interface{})
+		require.True(t, ok)
+		require.Len(t, replies, 1)
+		replyErr, ok := replies[0].(error)
+		require.True(t, ok)
+		require.EqualError(t, replyErr, writeErr)
+	})
+
+	t.Run("EXEC still returns zero for missing keys", func(t *testing.T) {
+		require.NoError(t, rdb.Do(ctx, "MULTI").Err())
+		require.NoError(t, rdb.Do(ctx, "EXPIRE", "missing", 100).Err())
+		result, err := rdb.Do(ctx, "EXEC").Result()
+		require.NoError(t, err)
+		require.Equal(t, []interface{}{int64(0)}, result)
+	})
+
+	require.NoError(t, rdb.ConfigSet(ctx, "rocksdb.write_options.write_batch_max_bytes", "0").Err())
+	require.NoError(t, rdb.Expire(ctx, "foo", time.Hour).Err())
+	require.True(t, rdb.Expire(ctx, "foo", 2*time.Hour).Val())
+}

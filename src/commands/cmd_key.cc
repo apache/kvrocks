@@ -262,8 +262,10 @@ class CommandExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s = timestamp_ <= 0 ? redis.Del(ctx, args_[1])
-                             : redis.Expire(ctx, args_[1], static_cast<uint64_t>(timestamp_) * 1000);
+    const auto now_ms = util::GetTimeStampMS();
+    auto s = timestamp_ <= static_cast<int64_t>(now_ms / 1000)
+                 ? redis.Del(ctx, args_[1])
+                 : redis.Expire(ctx, args_[1], static_cast<uint64_t>(timestamp_) * 1000);
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {
@@ -292,8 +294,10 @@ class CommandPExpireAt : public Commander {
   Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
     redis::Database redis(srv->storage, conn->GetNamespace());
 
-    auto s =
-        timestamp_ <= 0 ? redis.Del(ctx, args_[1]) : redis.Expire(ctx, args_[1], static_cast<uint64_t>(timestamp_));
+    const auto now_ms = util::GetTimeStampMS();
+    auto s = timestamp_ <= static_cast<int64_t>(now_ms)
+                 ? redis.Del(ctx, args_[1])
+                 : redis.Expire(ctx, args_[1], static_cast<uint64_t>(timestamp_));
     if (s.ok()) {
       *output = redis::Integer(1);
     } else {

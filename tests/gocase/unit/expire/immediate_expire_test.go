@@ -37,7 +37,11 @@ func TestImmediateExpire(t *testing.T) {
 
 	for _, cmd := range []string{"EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"} {
 		t.Run(cmd, func(t *testing.T) {
-			for _, value := range []int64{-2_000_000_000, -2_000_000_000_000, -1, 0} {
+			values := []int64{-2_000_000_000, -2_000_000_000_000, -1, 0}
+			if cmd == "EXPIREAT" || cmd == "PEXPIREAT" {
+				values = append(values, 1)
+			}
+			for _, value := range values {
 				require.NoError(t, rdb.Set(ctx, "key", "v", 0).Err())
 				result, err := rdb.Do(ctx, cmd, "key", value).Int64()
 				require.NoError(t, err)

@@ -206,6 +206,42 @@ func TestKeyspaceNotify(t *testing.T) {
 	})
 }
 
+func TestKeyspaceNotifyTransactionRollback(t *testing.T) {
+	srv := util.StartServer(t, map[string]string{"notify-keyspace-events": "KEA"})
+	defer srv.Close()
+
+	ctx := context.Background()
+	rdb := srv.NewClient()
+	defer func() { require.NoError(t, rdb.Close()) }()
+
+	require.NoError(t, rdb.Do(ctx, "FT.CREATE", "idx", "ON", "HASH", "PREFIX", "1", "h:",
+		"SCHEMA", "n", "NUMERIC").Err())
+	require.NoError(t, rdb.HSet(ctx, "h:one", "n", "1").Err())
+
+	pubsub := rdb.PSubscribe(ctx, "__keyspace@0__:*", "__keyevent@0__:*")
+	defer func() { require.NoError(t, pubsub.Close()) }()
+	drainSubscribeConfirms(t, ctx, pubsub, 2)
+
+	// DEL fits in the batch, but deleting the numeric index entry does not.
+	require.NoError(t, rdb.ConfigSet(ctx, "rocksdb.write_options.write_batch_max_bytes", "64").Err())
+	require.NoError(t, rdb.Do(ctx, "MULTI").Err())
+	require.NoError(t, rdb.Do(ctx, "DEL", "h:one").Err())
+	// The next reply must not include the rolled-back DEL's integer result.
+	require.NoError(t, rdb.Do(ctx, "FT.SEARCH", "idx", "@n:[1 1]").Err())
+	require.NoError(t, rdb.Do(ctx, "SET", "after", "ok").Err())
+
+	replies, err := rdb.Do(ctx, "EXEC").Slice()
+	require.NoError(t, err)
+	require.Len(t, replies, 3)
+	require.ErrorContains(t, replies[0].(error), "Memory limit reached")
+	require.Equal(t, []interface{}{int64(1), "h:one", []interface{}{"n", "1"}}, replies[1])
+	require.Equal(t, "OK", replies[2])
+	require.Equal(t, "1", rdb.HGet(ctx, "h:one", "n").Val())
+	expectMessage(t, ctx, pubsub, "__keyspace@0__:after", "set")
+	expectMessage(t, ctx, pubsub, "__keyevent@0__:set", "after")
+	expectNoMessage(t, ctx, pubsub)
+}
+
 func TestKeyspaceNotifyDisabled(t *testing.T) {
 	srv := util.StartServer(t, map[string]string{})
 	defer srv.Close()

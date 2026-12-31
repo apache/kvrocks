@@ -78,6 +78,9 @@ class CommandExec : public Commander {
     }
 
     auto storage = srv->storage;
+    // If EXEC stops early, some commands may not have replies yet.
+    // Use the queued command count to keep the error array length correct.
+    auto command_count = conn->GetMultiExecCommands()->size();
     // Execute multi-exec commands
     conn->SetInExec();
     auto s = storage->BeginTxn();
@@ -101,7 +104,7 @@ class CommandExec : public Commander {
     if (s) {
       conn->Reply(Array(conn->GetQueuedReplies()));
     } else {
-      conn->Reply(Array(std::vector<std::string>(conn->GetQueuedReplies().size(), redis::Error(s))));
+      conn->Reply(Array(std::vector<std::string>(command_count, redis::Error(s))));
     }
 
     conn->ClearQueuedReplies();

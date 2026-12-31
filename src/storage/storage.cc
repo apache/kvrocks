@@ -48,6 +48,7 @@
 #include "rocksdb/write_batch.h"
 #include "rocksdb_crc32c.h"
 #include "server/server.h"
+#include "status.h"
 #include "storage/batch_indexer.h"
 #include "string_util.h"
 #include "table_properties_collector.h"
@@ -976,6 +977,7 @@ Status Storage::BeginTxn() {
   // The EXEC command is exclusive and shouldn't have multi transaction at the same time,
   // so it's fine to reset the global write batch without any lock.
   is_txn_mode_ = true;
+  txn_savepoint_error_ = Status::OK();
   // Set overwrite_key to false to avoid overwriting the existing key in case
   // like downstream would parse the replication log etc.
   txn_write_batch_ = std::make_unique<rocksdb::WriteBatchWithIndex>(
@@ -988,16 +990,40 @@ Status Storage::CommitTxn() {
   if (!is_txn_mode_) {
     return Status{Status::NotOK, "cannot commit while not in transaction mode"};
   }
-  engine::Context ctx(this);
-  auto s = writeToDB(ctx, default_write_opts_, txn_write_batch_->GetWriteBatch());
-
-  is_txn_mode_ = false;
-  txn_write_batch_ = nullptr;
-  if (s.ok()) {
-    return Status::OK();
+  auto s = txn_savepoint_error_;
+  if (s.IsOK()) {
+    engine::Context ctx(this);
+    auto write_s = writeToDB(ctx, default_write_opts_, txn_write_batch_->GetWriteBatch());
+    if (!write_s.ok()) s = {Status::NotOK, write_s.ToString()};
   }
-  return {Status::NotOK, s.ToString()};
+  is_txn_mode_ = false;
+  txn_write_batch_.reset();
+  return s;
 }
+
+Status Storage::SetTxnSavepoint() {
+  if (!is_txn_mode_) {
+    return Status{Status::NotOK, "cannot set savepoint while not in transaction mode"};
+  }
+  if (!txn_savepoint_error_.IsOK()) return txn_savepoint_error_;
+  txn_write_batch_->SetSavePoint();
+  return Status::OK();
+}
+
+Status Storage::FinishTxnSavepoint(bool keep_writes) {
+  if (!is_txn_mode_) {
+    return Status{Status::NotOK, "cannot finish savepoint while not in transaction mode"};
+  }
+  if (!txn_savepoint_error_.IsOK()) return txn_savepoint_error_;
+  auto s = keep_writes ? txn_write_batch_->PopSavePoint() : txn_write_batch_->RollbackToSavePoint();
+  if (!s.ok()) {
+    txn_savepoint_error_ = Status{Status::NotOK, s.ToString()}.Prefixed(
+        keep_writes ? "failed to pop txn savepoint" : "failed to rollback txn savepoint");
+  }
+  return txn_savepoint_error_;
+}
+
+bool Storage::IsTxnBatchUsable() const { return is_txn_mode_ && txn_savepoint_error_.IsOK(); }
 
 ObserverOrUniquePtr<rocksdb::WriteBatchBase> Storage::GetWriteBatchBase() {
   if (is_txn_mode_) {

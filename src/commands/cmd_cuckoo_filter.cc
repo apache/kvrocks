@@ -108,10 +108,7 @@ class CommandCFReserve : public Commander {
                                kCuckooFilterDefaultPageSize);
 
     if (!s.ok()) {
-      if (s.IsInvalidArgument()) {
-        return CuckooFilterCommandStatus(s);
-      }
-      return {Status::RedisExecErr, "failed to create cuckoo filter"};
+      return CuckooFilterCommandStatus(s);
     }
 
     *output = redis::SimpleString("OK");

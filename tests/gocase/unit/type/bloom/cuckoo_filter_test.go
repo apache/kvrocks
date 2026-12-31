@@ -113,6 +113,18 @@ func TestCuckooFilter(t *testing.T) {
 		require.Equal(t, "MBbloomCF", rdb.Type(ctx, key).Val())
 	})
 
+	t.Run("Reserve propagates write batch errors", func(t *testing.T) {
+		const option = "rocksdb.write_options.write_batch_max_bytes"
+		require.NoError(t, rdb.ConfigSet(ctx, option, "10").Err())
+		t.Cleanup(func() { require.NoError(t, rdb.ConfigSet(ctx, option, "0").Err()) })
+
+		key := "test_cuckoo_filter_reserve_write_error"
+		require.EqualError(t, rdb.Do(ctx, "cf.reserve", key, "1000").Err(), "ERR Operation aborted: Memory limit reached")
+		exists, err := rdb.Exists(ctx, key).Result()
+		require.NoError(t, err)
+		require.Zero(t, exists)
+	})
+
 	t.Run("Reserve invalid capacity", func(t *testing.T) {
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_str", "abc").Err(), "invalid capacity")
 		require.ErrorContains(t, rdb.Do(ctx, "cf.reserve", "cf_bad_cap_neg", "-1").Err(), "invalid capacity")

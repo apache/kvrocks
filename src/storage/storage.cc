@@ -292,10 +292,11 @@ Status Storage::Open(DBOpenMode mode) {
 
   bool cache_index_and_filter_blocks = config_->rocks_db.cache_index_and_filter_blocks;
   size_t block_cache_size = config_->rocks_db.block_cache_size * MiB;
-  size_t metadata_block_cache_size = config_->rocks_db.metadata_block_cache_size * MiB;
-  size_t subkey_block_cache_size = config_->rocks_db.subkey_block_cache_size * MiB;
   if (block_cache_size == 0) {
-    block_cache_size = metadata_block_cache_size + subkey_block_cache_size;
+    // Also protect callers that construct Config directly: HyperClockCache aborts at zero capacity.
+    WARN("rocksdb.block_cache_size is 0; using 4096 MiB. Set a positive value.");
+    config_->rocks_db.block_cache_size = 4096;
+    block_cache_size = 4096 * MiB;
   }
 
   rocksdb::Options options = InitRocksDBOptions();

@@ -264,6 +264,8 @@ struct Config {
     int level0_slowdown_writes_trigger;
     int level0_stop_writes_trigger;
     int level0_file_num_compaction_trigger;
+    uint64_t soft_pending_compaction_bytes_limit;
+    uint64_t hard_pending_compaction_bytes_limit;
     rocksdb::CompressionType compression;
     int compression_start_level;
     int compression_level;

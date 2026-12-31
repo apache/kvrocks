@@ -316,6 +316,10 @@ Config::Config() {
       {"rocksdb.level0_stop_writes_trigger", false, new IntField(&rocks_db.level0_stop_writes_trigger, 40, 1, 1024)},
       {"rocksdb.level0_file_num_compaction_trigger", false,
        new IntField(&rocks_db.level0_file_num_compaction_trigger, 4, 1, 1024)},
+      {"rocksdb.soft_pending_compaction_bytes_limit", false,
+       new UInt64Field(&rocks_db.soft_pending_compaction_bytes_limit, 64ULL * GiB, 0, UINT64_MAX)},
+      {"rocksdb.hard_pending_compaction_bytes_limit", false,
+       new UInt64Field(&rocks_db.hard_pending_compaction_bytes_limit, 256ULL * GiB, 0, UINT64_MAX)},
       {"rocksdb.enable_blob_files", false, new YesNoField(&rocks_db.enable_blob_files, false)},
       {"rocksdb.min_blob_size", false, new IntField(&rocks_db.min_blob_size, 4096, 0, INT_MAX)},
       {"rocksdb.blob_file_size", false, new IntField(&rocks_db.blob_file_size, 268435456, 0, INT_MAX)},
@@ -511,6 +515,17 @@ void Config::initFieldCallback() {
   auto set_cf_option_cb = [](Server *srv, const std::string &k, const std::string &v) -> Status {
     if (!srv) return Status::OK();  // srv is nullptr when load config from file
     return srv->storage->SetOptionForAllColumnFamilies(TrimRocksDbPrefix(k), v);
+  };
+  auto set_pending_compaction_limits = [this](Server *srv, const std::string &, const std::string &) -> Status {
+    if (!srv) return Status::OK();
+
+    // RocksDB adjusts the soft limit when opening the DB, but not in SetOptions.
+    // Recompute it from the configured values whenever either limit changes.
+    auto soft = rocks_db.soft_pending_compaction_bytes_limit;
+    const auto hard = rocks_db.hard_pending_compaction_bytes_limit;
+    if (soft == 0 || (hard != 0 && soft > hard)) soft = hard;
+    return srv->storage->SetOptionForAllColumnFamilies({{"soft_pending_compaction_bytes_limit", std::to_string(soft)},
+                                                        {"hard_pending_compaction_bytes_limit", std::to_string(hard)}});
   };
 
   auto set_compression_type_cb = [](Server *srv, [[maybe_unused]] const std::string &k,
@@ -869,6 +884,8 @@ void Config::initFieldCallback() {
           {"rocksdb.max_write_buffer_number", set_cf_option_cb},
           {"rocksdb.min_write_buffer_number_to_merge", set_cf_option_cb},
           {"rocksdb.level0_file_num_compaction_trigger", set_cf_option_cb},
+          {"rocksdb.soft_pending_compaction_bytes_limit", set_pending_compaction_limits},
+          {"rocksdb.hard_pending_compaction_bytes_limit", set_pending_compaction_limits},
           {"rocksdb.compression", set_compression_type_cb},
           {"rocksdb.compression_start_level", set_compression_start_level_cb},
 #ifdef ENABLE_OPENSSL

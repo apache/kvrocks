@@ -363,6 +363,14 @@ class Storage {
   void SetDBInRetryableIOError(bool yes_or_no) { db_in_retryable_io_error_ = yes_or_no; }
   bool IsDBInRetryableIOError() const { return db_in_retryable_io_error_; }
 
+  // Write stall state, which can be read without accessing the DB.
+  void OnWriteStallConditionChanged(rocksdb::WriteStallCondition prev, rocksdb::WriteStallCondition cur);
+  bool IsWriteStopped() const { return write_stopped_cfs_.load(std::memory_order_relaxed) > 0; }
+  bool IsWriteDelayed() const { return write_delayed_cfs_.load(std::memory_order_relaxed) > 0; }
+  uint64_t GetCachedDelayedWriteRate() const { return cached_delayed_write_rate_.load(std::memory_order_relaxed); }
+  // Refresh the cached delayed write rate from the DB. The caller must make sure the DB is open.
+  void RefreshCachedDelayedWriteRate();
+
   /// Redis PSYNC relies on a Unique Replication Sequence Id when use-rsid-psync
   /// enabled.
   /// ShiftReplId would generate an Id and write it to propagate cf.
@@ -392,6 +400,11 @@ class Storage {
   bool db_closing_ = true;
 
   std::atomic<bool> db_in_retryable_io_error_{false};
+  // The number of column families whose writes are stopped or delayed.
+  std::atomic<int> write_stopped_cfs_{0};
+  std::atomic<int> write_delayed_cfs_{0};
+  std::atomic<uint64_t> cached_delayed_write_rate_{0};
+  void resetWriteStallState();
 
   // is_txn_mode_ is used to determine whether the current Storage is in transactional mode,
   // .i.e, in "EXEC" command(CommandExec).

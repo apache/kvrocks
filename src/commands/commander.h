@@ -89,7 +89,20 @@ enum CommandFlags : uint64_t {
   kCmdAdmin = 1ULL << 11,
   // "skip-monitor" flag, for commands that should skip monitor feed
   kCmdSkipMonitor = 1ULL << 12,
+  // "lock-free" flag, for commands that must keep responding while other commands hold
+  // the global works concurrency lock, e.g. health probes. These commands don't take the
+  // lock at all, so they must not access RocksDB or any state guarded only by that lock.
+  kCmdNoConcurrencyLock = 1ULL << 13,
 };
+
+// Returns an error for flag combinations that are never valid, whether the flags come
+// from the command attribute or from a flag generator.
+inline Status ValidateCommandFlags(uint64_t flags) {
+  if ((flags & kCmdWrite) && (flags & kCmdNoConcurrencyLock)) {
+    return {Status::NotOK, "flags 'write' and 'lock-free' can't be combined"};
+  }
+  return Status::OK();
+}
 
 enum class CommandCategory : uint8_t {
   Unknown = 0,
@@ -275,7 +288,10 @@ struct CommandAttributes {
 
   auto GenerateFlags(const std::vector<std::string> &args, const Config &config) const {
     uint64_t res = flags_;
-    if (flag_gen_) res = flag_gen_(res, args, config);
+    if (flag_gen_) {
+      res = flag_gen_(res, args, config);
+      CHECK(ValidateCommandFlags(res));
+    }
     return res;
   }
 
@@ -374,12 +390,21 @@ inline uint64_t ParseCommandFlags(const std::string &description, const std::str
       flags |= kCmdBlocking;
     else if (flag == "admin")
       flags |= kCmdAdmin;
+    else if (flag == "lock-free")
+      flags |= kCmdNoConcurrencyLock;
     else {
       std::cout << fmt::format("Encountered non-existent flag '{}' in command {} in command attribute parsing", flag,
                                cmd_name)
                 << std::endl;
       std::abort();
     }
+  }
+
+  if (auto s = ValidateCommandFlags(flags); !s) {
+    std::cout << fmt::format("Invalid flags '{}' in command {} in command attribute parsing: {}", description, cmd_name,
+                             s.Msg())
+              << std::endl;
+    std::abort();
   }
 
   return flags;
@@ -401,6 +426,7 @@ inline std::vector<std::string> CommandAttributes::FlagsToString(uint64_t flags)
   if (flags & kCmdAuth) res.emplace_back("auth");
   if (flags & kCmdAdmin) res.emplace_back("admin");
   if (flags & kCmdSkipMonitor) res.emplace_back("skip-monitor");
+  if (flags & kCmdNoConcurrencyLock) res.emplace_back("lock-free");
 
   return res;
 }

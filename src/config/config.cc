@@ -181,6 +181,7 @@ Config::Config() {
       {"timeout", false, new IntField(&timeout, 0, 0, INT_MAX)},
       {"tcp-backlog", true, new IntField(&backlog, 511, 0, INT_MAX)},
       {"maxclients", false, new IntField(&maxclients, 10240, 0, INT_MAX)},
+      {"health-worker-stall-threshold-ms", false, new IntField(&health_worker_stall_threshold_ms, 1000, 200, INT_MAX)},
       {"client-output-buffer-limit", false,
        new StringField(&client_output_buffer_limit_str_, "normal 0 0 0 slave 0 0 0 pubsub 0 0 0")},
       {"max-backup-to-keep", false, new IntField(&max_backup_to_keep, 1, 0, 1)},
@@ -609,6 +610,11 @@ void Config::initFieldCallback() {
            [this]([[maybe_unused]] Server *srv, [[maybe_unused]] const std::string &k, const std::string &v) -> Status {
              std::vector<std::string> args = util::Split(v, " \t");
              binds = std::move(args);
+             return Status::OK();
+           }},
+          {"health-worker-stall-threshold-ms",
+           [this](Server *srv, [[maybe_unused]] const std::string &k, [[maybe_unused]] const std::string &v) -> Status {
+             if (srv) srv->SetHealthStallThresholdMs(health_worker_stall_threshold_ms);
              return Status::OK();
            }},
           {"maxclients",

@@ -547,7 +547,8 @@ StatusOr<std::string> Cluster::GetReplicas(const std::string &node_id) {
     node_str.append(replica->failed ? fmt::format("slave,fail {} ", node_id) : fmt::format("slave {} ", node_id));
 
     // Ping sent, pong received, config epoch, link status
-    node_str.append(fmt::format("{} {} {} {}", now - 1, now, version_, replica->failed ? "disconnected" : "connected"));
+    node_str.append(
+        fmt::format("{} {} {} {}", now - 1, now, version_.load(), replica->failed ? "disconnected" : "connected"));
 
     replicas_desc.append(node_str + "\n");
   }
@@ -581,7 +582,7 @@ std::string Cluster::genNodesDescription() {
 
     // Ping sent, pong received, config epoch, link status
     auto link_state = (node->id == myid_ || !node->failed) ? "connected" : "disconnected";
-    node_str.append(fmt::format("{} {} {} {}", now - 1, now, version_, link_state));
+    node_str.append(fmt::format("{} {} {} {}", now - 1, now, version_.load(), link_state));
 
     if (node->role == kClusterMaster) {
       auto iter = slots_infos.find(node->id);
@@ -680,7 +681,7 @@ Status Cluster::DumpClusterNodes(const std::string &file) {
   std::string tmp_path = file + ".tmp";
   remove(tmp_path.data());
   std::ofstream output_file(tmp_path, std::ios::out);
-  output_file << fmt::format("version {}\n", version_);
+  output_file << fmt::format("version {}\n", version_.load());
   output_file << fmt::format("id {}\n", myid_);
   output_file << genNodesInfo();
   output_file.close();

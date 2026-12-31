@@ -54,12 +54,25 @@
 #include "server.h"
 #include "storage/scripting.h"
 
+// The interval of the worker heartbeat which is used to detect stalled workers.
+constexpr timeval kWorkerHeartbeatInterval = {0, 100 * 1000};
+
+WorkerHealth::WorkerHealth() : last_heartbeat_ms(NowMs()) {}
+
+int64_t WorkerHealth::NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 Worker::Worker(Server *srv, Config *config) : srv(srv), base_(event_base_new()) {
   if (!base_) throw std::runtime_error{"event base failed to be created"};
 
   timer_.reset(NewEvent(base_, -1, EV_PERSIST));
   timeval tm = {10, 0};
   evtimer_add(timer_.get(), &tm);
+
+  heartbeat_timer_.reset(event_new(base_, -1, EV_PERSIST, EventCallbackFunc<&Worker::heartbeatCB>, this));
+  evtimer_add(heartbeat_timer_.get(), &kWorkerHeartbeatInterval);
 
   if (config->socket_fd != -1) {
     if (const Status s = listenFD(config->socket_fd, config->port, config->backlog); !s.IsOK()) {
@@ -102,6 +115,7 @@ Worker::~Worker() {
   listen_events_.clear();
 
   timer_.reset();
+  heartbeat_timer_.reset();
   if (rate_limit_group_) {
     bufferevent_rate_limit_group_free(rate_limit_group_);
   }
@@ -116,6 +130,10 @@ void Worker::TimerCB(int, [[maybe_unused]] int16_t events) {
   auto config = srv->GetConfig();
   if (config->timeout == 0) return;
   KickoutIdleClients(config->timeout);
+}
+
+void Worker::heartbeatCB(evutil_socket_t, [[maybe_unused]] int16_t events) {
+  health_->last_heartbeat_ms.store(WorkerHealth::NowMs(), std::memory_order_relaxed);
 }
 
 void Worker::newTCPConnection(evconnlistener *listener, evutil_socket_t fd, [[maybe_unused]] sockaddr *address,

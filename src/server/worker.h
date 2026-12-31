@@ -26,6 +26,7 @@
 #include <event2/util.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <lua.hpp>
@@ -41,6 +42,22 @@
 #include "redis_connection.h"
 
 class Server;
+
+// The health state of a worker, which is read by CLUSTERX HEALTH from other
+// threads without taking any lock.
+struct WorkerHealth {
+  using CmdClock = std::chrono::high_resolution_clock;
+
+  WorkerHealth();
+
+  // The steady clock time in milliseconds of the last heartbeat of the worker's event loop.
+  std::atomic<int64_t> last_heartbeat_ms;
+  // The start time of the command currently executed by the worker,
+  // in CmdClock ticks since its epoch, or 0 if no command is running.
+  std::atomic<CmdClock::rep> cmd_start{0};
+
+  static int64_t NowMs();
+};
 
 class Worker : EventCallbackBase<Worker>, EvconnlistenerBase<Worker> {
  public:
@@ -75,6 +92,8 @@ class Worker : EventCallbackBase<Worker>, EvconnlistenerBase<Worker> {
 
   void TimerCB(int, int16_t events);
 
+  const std::shared_ptr<WorkerHealth> &Health() const { return health_; }
+
   lua_State *Lua() { return lua_; }
   void LuaReset();
   int64_t GetLuaMemorySize();
@@ -87,10 +106,13 @@ class Worker : EventCallbackBase<Worker>, EvconnlistenerBase<Worker> {
   Status listenTCP(const std::string &host, uint32_t port, int backlog);
   void newTCPConnection(evconnlistener *listener, evutil_socket_t fd, sockaddr *address, int socklen);
   void newUnixSocketConnection(evconnlistener *listener, evutil_socket_t fd, sockaddr *address, int socklen);
+  void heartbeatCB(evutil_socket_t, int16_t events);
   redis::Connection *removeConnection(int fd);
 
   event_base *base_;
   UniqueEvent timer_;
+  UniqueEvent heartbeat_timer_;
+  std::shared_ptr<WorkerHealth> health_ = std::make_shared<WorkerHealth>();
   std::thread::id tid_;
   std::vector<evconnlistener *> listen_events_;
   std::mutex conns_mu_;

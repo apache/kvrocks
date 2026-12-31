@@ -148,7 +148,9 @@ class CommandClusterX : public Commander {
   Status Parse(const std::vector<std::string> &args) override {
     subcommand_ = util::ToLower(args[1]);
 
-    if (args.size() == 2 && (subcommand_ == "version" || subcommand_ == "myid")) return Status::OK();
+    if (args.size() == 2 && (subcommand_ == "version" || subcommand_ == "myid" || subcommand_ == "health")) {
+      return Status::OK();
+    }
 
     if (subcommand_ == "setnodeid" && args_.size() == 3 && args_[2].size() == kClusterNodeIdLen) return Status::OK();
 
@@ -244,7 +246,7 @@ class CommandClusterX : public Commander {
     }
 
     return {Status::RedisParseErr,
-            "CLUSTERX command, CLUSTERX VERSION|MYID|SETNODEID|SETNODES|SETSLOT|MIGRATE|FLUSHSLOTS"};
+            "CLUSTERX command, CLUSTERX VERSION|MYID|HEALTH|SETNODEID|SETNODES|SETSLOT|MIGRATE|FLUSHSLOTS"};
   }
 
   Status Execute([[maybe_unused]] engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
@@ -282,6 +284,10 @@ class CommandClusterX : public Commander {
       *output = redis::BulkString(std::to_string(v));
     } else if (subcommand_ == "myid") {
       *output = redis::BulkString(srv->cluster->GetMyId());
+    } else if (subcommand_ == "health") {
+      // HEALTH runs without the works concurrency lock, so it must not access
+      // RocksDB or any state guarded only by that lock.
+      *output = redis::BulkString(srv->GetClusterHealth().ToString());
     } else if (subcommand_ == "migrate") {
       if (sync_migrate_) {
         sync_migrate_ctx_ = std::make_unique<SyncMigrateContext>(srv, conn, sync_migrate_timeout_);
@@ -340,6 +346,16 @@ static uint64_t GenerateClusterFlag(uint64_t flags, const std::vector<std::strin
   return flags;
 }
 
+static uint64_t GenerateClusterXFlag(uint64_t flags, const std::vector<std::string> &args) {
+  // CLUSTERX HEALTH is a health probe which must keep responding while other
+  // commands hold the works concurrency lock, or while the server is loading.
+  if (args.size() == 2 && util::EqualICase(args[1], "health")) {
+    return flags | kCmdNoConcurrencyLock | kCmdLoading;
+  }
+
+  return GenerateClusterFlag(flags, args);
+}
+
 class CommandReadOnly : public Commander {
  public:
   Status Execute([[maybe_unused]] engine::Context &ctx, [[maybe_unused]] Server *srv, Connection *conn,
@@ -372,7 +388,7 @@ class CommandAsking : public Commander {
 
 REDIS_REGISTER_COMMANDS(Cluster,
                         MakeCmdAttr<CommandCluster>("cluster", -2, "no-script admin", NO_KEY, GenerateClusterFlag),
-                        MakeCmdAttr<CommandClusterX>("clusterx", -2, "no-script admin", NO_KEY, GenerateClusterFlag),
+                        MakeCmdAttr<CommandClusterX>("clusterx", -2, "no-script admin", NO_KEY, GenerateClusterXFlag),
                         MakeCmdAttr<CommandReadOnly>("readonly", 1, "no-multi", NO_KEY),
                         MakeCmdAttr<CommandReadWrite>("readwrite", 1, "no-multi", NO_KEY),
                         MakeCmdAttr<CommandAsking>("asking", 1, "", NO_KEY), )

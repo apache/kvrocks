@@ -127,6 +127,7 @@ struct Config {
   spdlog::level::level_enum log_level = spdlog::level::info;
   int backlog = 511;
   int maxclients = 10000;
+  int health_worker_stall_threshold_ms = 1000;
   ClientOutputBufferLimit client_output_buffer_limits[static_cast<size_t>(ClientKind::kCount)];
 
   ClientOutputBufferLimit &GetClientOutputBufferLimit(ClientKind kind) {

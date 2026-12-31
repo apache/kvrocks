@@ -31,6 +31,7 @@
 #include <lua.hpp>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -87,7 +88,8 @@ class Worker : EventCallbackBase<Worker>, EvconnlistenerBase<Worker> {
   Status listenTCP(const std::string &host, uint32_t port, int backlog);
   void newTCPConnection(evconnlistener *listener, evutil_socket_t fd, sockaddr *address, int socklen);
   void newUnixSocketConnection(evconnlistener *listener, evutil_socket_t fd, sockaddr *address, int socklen);
-  redis::Connection *removeConnection(int fd);
+  redis::Connection *removeConnection(int fd, std::optional<uint64_t> id = std::nullopt);
+  void freeConnection(redis::Connection *conn);
 
   event_base *base_;
   UniqueEvent timer_;

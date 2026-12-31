@@ -362,19 +362,20 @@ Status Worker::AddConnection(redis::Connection *c) {
   return Status::OK();
 }
 
-redis::Connection *Worker::removeConnection(int fd) {
+redis::Connection *Worker::removeConnection(int fd, std::optional<uint64_t> id) {
   redis::Connection *conn = nullptr;
 
   std::unique_lock<std::mutex> lock(conns_mu_);
   auto iter = conns_.find(fd);
-  if (iter != conns_.end()) {
+  if (iter != conns_.end() && (!id || iter->second->GetID() == *id)) {
     conn = iter->second;
     conns_.erase(iter);
     srv->DecrClientNum();
+    return conn;
   }
 
   iter = monitor_conns_.find(fd);
-  if (iter != monitor_conns_.end()) {
+  if (iter != monitor_conns_.end() && (!id || iter->second->GetID() == *id)) {
     conn = iter->second;
     monitor_conns_.erase(iter);
     srv->DecrClientNum();
@@ -436,10 +437,7 @@ void Worker::DetachConnection(redis::Connection *conn) {
   bufferevent_setcb(bev, nullptr, nullptr, nullptr, nullptr);
 }
 
-void Worker::FreeConnection(redis::Connection *conn) {
-  if (!conn) return;
-
-  removeConnection(conn->GetFD());
+void Worker::freeConnection(redis::Connection *conn) {
   srv->ResetWatchedKeys(conn);
   srv->CleanupWaitConnection(conn);
   if (conn->IsPaused()) srv->RemovePausedConn(conn);
@@ -449,24 +447,16 @@ void Worker::FreeConnection(redis::Connection *conn) {
   delete conn;
 }
 
-void Worker::FreeConnectionByID(int fd, uint64_t id) {
-  std::unique_lock<std::mutex> lock(conns_mu_);
-  auto iter = conns_.find(fd);
-  if (iter != conns_.end() && iter->second->GetID() == id) {
-    if (rate_limit_group_ != nullptr) {
-      bufferevent_remove_from_rate_limit_group(iter->second->GetBufferEvent());
-    }
-    delete iter->second;
-    conns_.erase(iter);
-    srv->DecrClientNum();
-  }
+void Worker::FreeConnection(redis::Connection *conn) {
+  if (!conn) return;
 
-  iter = monitor_conns_.find(fd);
-  if (iter != monitor_conns_.end() && iter->second->GetID() == id) {
-    delete iter->second;
-    monitor_conns_.erase(iter);
-    srv->DecrClientNum();
-    srv->DecrMonitorClientNum();
+  removeConnection(conn->GetFD());
+  freeConnection(conn);
+}
+
+void Worker::FreeConnectionByID(int fd, uint64_t id) {
+  if (auto *conn = removeConnection(fd, id)) {
+    freeConnection(conn);
   }
 }
 
@@ -487,7 +477,8 @@ void Worker::UnpauseConnection(int fd, uint64_t id) {
   auto iter = conns_.find(fd);
   // Validate that the connection still exists and has the same id to avoid
   // use-after-free if the connection was freed between pause and unpause.
-  if (iter != conns_.end() && iter->second->GetID() == id) {
+  if (iter != conns_.end() && iter->second->GetID() == id && iter->second->IsPaused()) {
+    iter->second->SetLastInteraction();
     iter->second->Unpause();
   }
 }
@@ -618,7 +609,7 @@ void Worker::KickoutIdleClients(int timeout) {
     auto iter = conns_.upper_bound(last_iter_conn_fd_);
     while (iterations--) {
       if (iter == conns_.end()) iter = conns_.begin();
-      if (static_cast<int>(iter->second->GetIdleTime()) >= timeout) {
+      if (!iter->second->IsPaused() && static_cast<int>(iter->second->GetIdleTime()) >= timeout) {
         to_be_killed_conns.emplace_back(iter->first, iter->second->GetID());
       }
       iter++;

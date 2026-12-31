@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <rocksdb/slice.h>
 #include <rocksdb/status.h>
 #include <rocksdb/write_batch.h>
 
@@ -28,14 +29,36 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "storage/storage.h"
 
 namespace redis {
 
+class CuckooDumpPayload {
+ public:
+  CuckooDumpPayload();
+
+  void Reserve(size_t size) { data_.reserve(size); }
+  // Appends one existing page as [filter index][page index][page bytes].
+  void AppendPage(uint16_t filter_index, uint32_t page_index, const rocksdb::Slice &page);
+  const std::string &Data() const { return data_; }
+  std::string Take() { return std::move(data_); }
+
+ private:
+  std::string data_;
+};
+
 class CuckooPageCache {
  public:
+  struct DumpPageRange {
+    uint16_t filter_index = 0;
+    uint32_t num_buckets = 0;
+    uint32_t page_index = 0;
+    uint32_t page_count = 0;
+  };
+
   struct SlotMutation {
     uint8_t OldFingerprint() const { return old_fingerprint; }
 
@@ -67,6 +90,7 @@ class CuckooPageCache {
   rocksdb::Status SetBucketSlotWithUndo(uint16_t filter_index, uint32_t num_buckets, uint32_t bucket_index,
                                         uint32_t slot_idx, uint8_t fingerprint, SlotMutation *mutation);
   rocksdb::Status RestoreBucketSlot(const SlotMutation &mutation);
+  rocksdb::Status ScanPageBytes(const std::vector<DumpPageRange> &ranges, std::string *data);
   rocksdb::Status WriteBackDirtyPages(rocksdb::WriteBatchBase *batch);
 
   void DiscardCleanPages();
@@ -103,6 +127,7 @@ class CuckooPageCache {
                                      BucketRef *bucket);
   rocksdb::Status loadPage(const BucketLocation &location, PageEntry **page);
   rocksdb::Status loadPages(const std::vector<BucketLocation> &locations);
+  rocksdb::Status scanPageRange(const DumpPageRange &range, uint32_t buckets_per_page, CuckooDumpPayload *payload);
   PageEntry *cachePage(const std::string &page_key, PageEntry &&page);
   void markDirty(PageEntry *page);
   static rocksdb::Status normalizePage(const rocksdb::Status &status, uint32_t expected_size, PageEntry *page);

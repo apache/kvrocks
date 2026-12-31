@@ -21,8 +21,11 @@
 #include "cuckoo_filter_page.h"
 
 #include <algorithm>
+#include <limits>
 
+#include "common/db_util.h"
 #include "common/encoding.h"
+#include "cuckoo_filter.h"
 #include "storage/redis_db.h"
 
 namespace redis {
@@ -55,6 +58,17 @@ std::string GetCuckooPageKey(const Slice &ns_key, uint64_t version, bool slot_id
 }
 
 }  // namespace
+
+CuckooDumpPayload::CuckooDumpPayload() {
+  data_.append(kCuckooFilterDumpMagic.data(), kCuckooFilterDumpMagic.size());
+  PutFixed8(&data_, kCuckooFilterDumpFormatVersion);
+}
+
+void CuckooDumpPayload::AppendPage(uint16_t filter_index, uint32_t page_index, const rocksdb::Slice &page) {
+  PutFixed16(&data_, filter_index);
+  PutFixed32(&data_, page_index);
+  data_.append(page.data(), page.size());
+}
 
 CuckooPageCache::CuckooPageCache(engine::Storage *storage, engine::Context &ctx, const Slice &ns_key,
                                  bool slot_id_encoded, uint64_t version, uint8_t bucket_size, uint32_t page_size)
@@ -157,6 +171,84 @@ rocksdb::Status CuckooPageCache::RestoreBucketSlot(const SlotMutation &mutation)
     it->second.clean_list_iter = clean_page_keys_.insert(clean_page_keys_.end(), it->first);
   }
   return rocksdb::Status::OK();
+}
+
+rocksdb::Status CuckooPageCache::ScanPageBytes(const std::vector<DumpPageRange> &ranges, std::string *data) {
+  if (ranges.empty() || bucket_size_ == 0) {
+    return rocksdb::Status::InvalidArgument("invalid cuckoo filter page range");
+  }
+
+  CuckooDumpPayload payload;
+  size_t total_page_count = 0;
+  const uint32_t buckets_per_page = GetBucketsPerPage(page_size_, bucket_size_);
+  for (size_t range_index = 0; range_index < ranges.size(); ++range_index) {
+    const DumpPageRange &range = ranges[range_index];
+    if (range.num_buckets == 0) return rocksdb::Status::InvalidArgument("invalid cuckoo filter page range");
+    const uint32_t total_pages = (range.num_buckets - 1) / buckets_per_page + 1;
+    if (range.page_index > total_pages || range.page_count > total_pages - range.page_index) {
+      return rocksdb::Status::InvalidArgument("invalid cuckoo filter page range");
+    }
+    total_page_count += range.page_count;
+  }
+  payload.Reserve(kCuckooFilterDumpPayloadHeaderSize +
+                  total_page_count * (page_size_ + kCuckooFilterDumpPageHeaderSize));
+
+  for (const DumpPageRange &range : ranges) {
+    auto s = scanPageRange(range, buckets_per_page, &payload);
+    if (!s.ok()) return s;
+  }
+  *data = payload.Take();
+  return rocksdb::Status::OK();
+}
+
+rocksdb::Status CuckooPageCache::scanPageRange(const DumpPageRange &range, uint32_t buckets_per_page,
+                                               CuckooDumpPayload *payload) {
+  std::string subkey;
+  PutFixed16(&subkey, range.filter_index);
+  PutFixed32(&subkey, range.page_index);
+  const auto lower_key = InternalKey(ns_key_, subkey, version_, slot_id_encoded_).Encode();
+
+  const uint64_t end_page = static_cast<uint64_t>(range.page_index) + range.page_count;
+  std::string upper_key;
+  if (end_page <= std::numeric_limits<uint32_t>::max()) {
+    subkey.clear();
+    PutFixed16(&subkey, range.filter_index);
+    PutFixed32(&subkey, static_cast<uint32_t>(end_page));
+    upper_key = InternalKey(ns_key_, subkey, version_, slot_id_encoded_).Encode();
+  } else if (range.filter_index < std::numeric_limits<uint16_t>::max()) {
+    subkey.clear();
+    PutFixed16(&subkey, static_cast<uint16_t>(range.filter_index + 1));
+    upper_key = InternalKey(ns_key_, subkey, version_, slot_id_encoded_).Encode();
+  } else {
+    upper_key = InternalKey(ns_key_, "", version_ + 1, slot_id_encoded_).Encode();
+  }
+
+  auto read_options = ctx_.DefaultScanOptions();
+  rocksdb::Slice lower_bound(lower_key);
+  rocksdb::Slice upper_bound(upper_key);
+  read_options.iterate_lower_bound = &lower_bound;
+  read_options.iterate_upper_bound = &upper_bound;
+  auto iter = util::UniqueIterator(ctx_, read_options);
+  iter->Seek(lower_key);
+  for (; iter->Valid(); iter->Next()) {
+    InternalKey key(iter->key(), slot_id_encoded_);
+    auto page_key = key.GetSubKey();
+    uint16_t filter_index = 0;
+    uint32_t page_index = 0;
+    if (!GetFixed16(&page_key, &filter_index) || !GetFixed32(&page_key, &page_index) || !page_key.empty() ||
+        filter_index != range.filter_index || page_index < range.page_index ||
+        page_index >= static_cast<uint64_t>(range.page_index) + range.page_count) {
+      continue;
+    }
+    BucketLocation location;
+    auto s = resolveBucketLocation(filter_index, range.num_buckets, page_index * buckets_per_page, &location);
+    if (!s.ok()) return s;
+    if (iter->value().size() != location.expected_page_size) {
+      return rocksdb::Status::Corruption("invalid cuckoo filter page size");
+    }
+    payload->AppendPage(filter_index, page_index, iter->value());
+  }
+  return iter->status();
 }
 
 rocksdb::Status CuckooPageCache::WriteBackDirtyPages(rocksdb::WriteBatchBase *batch) {

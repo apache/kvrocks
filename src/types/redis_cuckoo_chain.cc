@@ -115,7 +115,7 @@ rocksdb::Status CuckooChain::Reserve(engine::Context &ctx, const Slice &user_key
 
   // Create a write batch for atomic operation
   auto batch = storage_->GetWriteBatchBase();
-  WriteBatchLogData log_data(kRedisCuckooFilter, std::vector<std::string>{kCFLogDataReserve, user_key.ToString()});
+  WriteBatchLogData log_data(kRedisCuckooFilter);
   s = batch->PutLogData(log_data.Encode());
   if (!s.ok()) return s;
 
@@ -131,15 +131,15 @@ rocksdb::Status CuckooChain::Reserve(engine::Context &ctx, const Slice &user_key
 }
 
 rocksdb::Status CuckooChain::Add(engine::Context &ctx, const Slice &user_key, const Slice &item, bool *added) {
-  return addItem(ctx, user_key, item, /*check_exists=*/false, kCFLogDataAdd, added);
+  return addItem(ctx, user_key, item, /*check_exists=*/false, added);
 }
 
 rocksdb::Status CuckooChain::AddNx(engine::Context &ctx, const Slice &user_key, const Slice &item, bool *added) {
-  return addItem(ctx, user_key, item, /*check_exists=*/true, kCFLogDataAddNx, added);
+  return addItem(ctx, user_key, item, /*check_exists=*/true, added);
 }
 
 rocksdb::Status CuckooChain::addItem(engine::Context &ctx, const Slice &user_key, const Slice &item, bool check_exists,
-                                     const std::string &log_cmd, bool *added) {
+                                     bool *added) {
   *added = false;
   std::string ns_key = AppendNamespacePrefix(user_key);
 
@@ -193,7 +193,7 @@ rocksdb::Status CuckooChain::addItem(engine::Context &ctx, const Slice &user_key
   if (!s.ok()) return s;
   if (!inserted) return rocksdb::Status::Aborted("filter is full");
 
-  s = commitPagesAndMetadata(ctx, user_key, ns_key, &metadata, pages, log_cmd);
+  s = commitPagesAndMetadata(ctx, ns_key, &metadata, pages);
   if (!s.ok()) return s;
 
   *added = true;
@@ -326,7 +326,7 @@ rocksdb::Status CuckooChain::Insert(engine::Context &ctx, const Slice &user_key,
   }
 
   if (inserted_something) {
-    s = commitPagesAndMetadata(ctx, user_key, ns_key, &metadata, pages, kCFLogDataInsert);
+    s = commitPagesAndMetadata(ctx, ns_key, &metadata, pages);
     if (!s.ok()) return s;
   }
   return rocksdb::Status::OK();
@@ -369,7 +369,7 @@ rocksdb::Status CuckooChain::Delete(engine::Context &ctx, const Slice &user_key,
     metadata.size--;
     metadata.num_deleted_items++;
     *deleted = true;
-    return commitPagesAndMetadata(ctx, user_key, ns_key, &metadata, pages, kCFLogDataDel);
+    return commitPagesAndMetadata(ctx, ns_key, &metadata, pages);
   }
 
   return rocksdb::Status::OK();
@@ -522,11 +522,10 @@ rocksdb::Status CuckooChain::expandAndInsertCuckooChain(CuckooChainMetadata *met
   return rocksdb::Status::OK();
 }
 
-rocksdb::Status CuckooChain::commitPagesAndMetadata(engine::Context &ctx, const Slice &user_key,
-                                                    const std::string &ns_key, const CuckooChainMetadata *metadata,
-                                                    CuckooPageCache &pages, const std::string &command) {
+rocksdb::Status CuckooChain::commitPagesAndMetadata(engine::Context &ctx, const std::string &ns_key,
+                                                    const CuckooChainMetadata *metadata, CuckooPageCache &pages) {
   auto batch = storage_->GetWriteBatchBase();
-  WriteBatchLogData log_data(kRedisCuckooFilter, std::vector<std::string>{command, user_key.ToString()});
+  WriteBatchLogData log_data(kRedisCuckooFilter);
   auto s = batch->PutLogData(log_data.Encode());
   if (!s.ok()) return s;
 

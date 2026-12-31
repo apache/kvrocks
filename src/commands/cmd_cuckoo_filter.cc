@@ -32,6 +32,15 @@ Status CuckooFilterCommandStatus(const rocksdb::Status &status) {
   if (status.IsInvalidArgument() && status.ToString().find(kErrMsgWrongType) != std::string::npos) {
     return {Status::RedisWrongType, "Operation against a key holding the wrong kind of value"};
   }
+  if (status.IsNotFound()) {
+    return {Status::RedisExecErr, "Not found"};
+  }
+  const char *msg = status.getState();
+  if ((status.IsAborted() || status.IsInvalidArgument()) && status.subcode() == rocksdb::Status::kNone &&
+      msg != nullptr && msg[0] != '\0') {
+    // Report only the message, without RocksDB's "Operation aborted: " / "Invalid argument: " prefix.
+    return {Status::RedisExecErr, msg};
+  }
   return {Status::RedisExecErr, status.ToString()};
 }
 
@@ -135,8 +144,7 @@ class CommandCFAdd : public Commander {
       return CuckooFilterCommandStatus(s);
     }
 
-    // Duplicate items are allowed, so successful insertions return 1.
-    *output = redis::Integer(added ? 1 : 0);
+    *output = conn->Bool(added);
     return Status::OK();
   }
 };
@@ -348,9 +356,6 @@ class CommandCFInfo : public Commander {
     redis::CuckooFilterInfo info;
     auto s = cuckoo_db.Info(ctx, args_[1], &info);
 
-    if (s.IsNotFound()) {
-      return {Status::RedisExecErr, "Not found"};
-    }
     if (!s.ok()) {
       return CuckooFilterCommandStatus(s);
     }
@@ -426,7 +431,7 @@ class CommandCFDel : public Commander {
       return CuckooFilterCommandStatus(s);
     }
 
-    *output = redis::Integer(deleted ? 1 : 0);
+    *output = conn->Bool(deleted);
     return Status::OK();
   }
 };

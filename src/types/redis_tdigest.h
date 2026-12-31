@@ -44,6 +44,11 @@ struct TDigestCreateOptions {
   uint32_t compression;
 };
 
+struct TDigestSnapshot {
+  CentroidsWithDelta data;
+  uint64_t merge_times = 0;
+};
+
 struct TDigestMergeOptions {
   uint32_t compression = 0;
   bool override_flag = false;
@@ -96,6 +101,9 @@ class TDigest : public SubKeyScanner {
   rocksdb::Status TrimmedMean(engine::Context& ctx, const Slice& digest_name, double low_cut_quantile,
                               double high_cut_quantile, TDigestTrimmedMeanResult* result);
   rocksdb::Status GetMetaData(engine::Context& context, const Slice& digest_name, TDigestMetadata* metadata);
+  rocksdb::Status GetSnapshotForDump(engine::Context& ctx, const Slice& digest_name, TDigestSnapshot* snapshot);
+  rocksdb::Status Restore(engine::Context& ctx, const Slice& digest_name, const TDigestSnapshot& snapshot,
+                          uint64_t expire_ms);
 
   rocksdb::Status CDF(engine::Context& ctx, const Slice& digest_name, const std::vector<double>& inputs,
                       TDigestCDFResult* result);

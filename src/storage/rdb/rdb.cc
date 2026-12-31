@@ -20,6 +20,7 @@
 
 #include "rdb.h"
 
+#include <cmath>
 #include <limits>
 
 #include "common/encoding.h"
@@ -75,6 +76,12 @@ constexpr const int RestoreRdbVersionLen = 2;                                  /
 constexpr const int RestoreFooterLen = RestoreRdbVersionLen + RDBCheckSumLen;  // 10 = ver len  + checksum len
 constexpr const int MinRdbVersionToVerifyChecksum = 5;
 
+// Redis moduleTypeEncodeId("TDIS-TYPE", 0), as registered by RedisBloom.
+constexpr uint64_t TDigestModuleID = 0x4c3212f9360f1000ULL;
+constexpr int RDBModuleEOF = 0;
+constexpr int RDBModuleUInt = 2;
+constexpr int RDBModuleDouble = 4;
+
 template <typename T>
 T LogWhenError(T &&s) {
   if (!s) {
@@ -103,7 +110,7 @@ Status RDB::VerifyPayloadChecksum(const std::string_view &payload) {
 
 StatusOr<int> RDB::LoadObjectType() {
   auto type = GET_OR_RET(stream_->ReadByte());
-  if (isObjectType(type)) {
+  if (isObjectType(type) || type == RDBTypeModule2) {
     return type;
   }
   return {Status::NotOK, fmt::format("invalid or unsupported object type: {}", type)};
@@ -410,6 +417,15 @@ Status RDB::Restore(engine::Context &ctx, const std::string &key, std::string_vi
   GET_OR_RET(VerifyPayloadChecksum(payload));
 
   auto type = GET_OR_RET(LoadObjectType());
+  if (type == RDBTypeModule2) {
+    auto id = GET_OR_RET(loadObjectLen(nullptr));
+    if (id != TDigestModuleID) return {Status::NotOK, "unsupported RDB module type"};
+    auto snapshot = GET_OR_RET(loadTDigestObject());
+    redis::TDigest tdigest(storage_, ns_);
+    auto expire_ms = ttl_ms > 0 ? ttl_ms + util::GetTimeStampMS() : 0;
+    db_status = tdigest.Restore(ctx, key, snapshot, expire_ms);
+    return db_status.ok() ? Status::OK() : Status{Status::RedisExecErr, db_status.ToString()};
+  }
 
   auto value = GET_OR_RET(loadRdbObject(type, key));
 
@@ -720,11 +736,10 @@ Status RDB::Dump(const std::string &key, const RedisType type) {
    * RDB version and CRC are both in little endian.
    */
 
-  // We should choose the minimum RDB version for compatibility consideration.
-  // For the current DUMP implementation, it was supported since from the Redis 2.6,
-  // so we choose the RDB version of Redis 2.6 as the minimum version.
-  buf[0] = MinRDBVersion & 0xff;
-  buf[1] = (MinRDBVersion >> 8) & 0xff;
+  // Redis 4.0 introduced the annotated module format in RDB version 8.
+  const int version = type == kRedisTDigest ? 8 : MinRDBVersion;
+  buf[0] = version & 0xff;
+  buf[1] = (version >> 8) & 0xff;
   s = stream_->Write((const char *)buf, 2);
   if (!s.IsOK()) return s;
 
@@ -750,6 +765,8 @@ Status RDB::SaveObjectType(const RedisType type) {
     robj_type = RDBTypeZSet2;
   } else if (type == kRedisSortedint) {
     robj_type = RDBTypeSet;
+  } else if (type == kRedisTDigest) {
+    robj_type = RDBTypeModule2;
   } else {
     WARN("Invalid or Not supported object type: {}", (int)type);
     return {Status::NotOK, "Invalid or Not supported object type"};
@@ -830,10 +847,111 @@ Status RDB::SaveObject(const std::string &key, const RedisType type) {
       return {Status::RedisExecErr, si_status.ToString()};
     }
     return SaveSortedintObject(ids);
+  } else if (type == kRedisTDigest) {
+    redis::TDigest tdigest(storage_, ns_);
+    redis::TDigestSnapshot snapshot;
+    if (auto s = tdigest.GetSnapshotForDump(ctx, key, &snapshot); !s.ok()) {
+      return {Status::RedisExecErr, s.ToString()};
+    }
+    return saveTDigestObject(snapshot);
   } else {
     WARN("Invalid or Not supported object type: {}", (int)type);
     return {Status::NotOK, "Invalid or Not supported object type"};
   }
+}
+
+Status RDB::saveTDigestObject(const redis::TDigestSnapshot &snapshot) {
+  auto save_uint = [this](uint64_t n) -> Status {
+    GET_OR_RET(RdbSaveLen(RDBModuleUInt));
+    return RdbSaveLen(n);
+  };
+  auto save_double = [this](double value) -> Status {
+    if (!std::isfinite(value)) return {Status::NotOK, "invalid TDigest double"};
+    GET_OR_RET(RdbSaveLen(RDBModuleDouble));
+    return rdbSaveBinaryDoubleValue(value);
+  };
+
+  const auto &data = snapshot.data;
+  GET_OR_RET(RdbSaveLen(TDigestModuleID));
+  GET_OR_RET(save_double(static_cast<double>(data.delta)));
+  GET_OR_RET(save_double(data.min));
+  GET_OR_RET(save_double(data.max));
+  // RedisBloom uses the full capacity, whereas Kvrocks caps its on-disk input buffer.
+  GET_OR_RET(save_uint(data.delta * 6 + 10));
+  GET_OR_RET(save_uint(data.centroids.size()));
+  GET_OR_RET(save_uint(0));  // unmerged nodes
+  GET_OR_RET(save_uint(snapshot.merge_times));
+  GET_OR_RET(save_double(data.total_weight));
+  GET_OR_RET(save_double(0));  // unmerged weight
+  for (const auto &c : data.centroids) GET_OR_RET(save_double(c.mean));
+  for (const auto &c : data.centroids) GET_OR_RET(save_double(c.weight));
+  return RdbSaveLen(RDBModuleEOF);
+}
+
+StatusOr<redis::TDigestSnapshot> RDB::loadTDigestObject() {
+  auto load_uint = [this]() -> StatusOr<uint64_t> {
+    if (GET_OR_RET(stream_->ReadByte()) != RDBModuleUInt) return {Status::NotOK, "expected RDB module integer"};
+    bool encoded = false;
+    auto value = GET_OR_RET(loadObjectLen(&encoded));
+    if (encoded || value > INT64_MAX) return {Status::NotOK, "invalid TDigest integer"};
+    return value;
+  };
+  auto load_double = [this]() -> StatusOr<double> {
+    if (GET_OR_RET(stream_->ReadByte()) != RDBModuleDouble) return {Status::NotOK, "expected RDB module double"};
+    auto value = GET_OR_RET(loadBinaryDouble());
+    if (!std::isfinite(value)) return {Status::NotOK, "invalid TDigest double"};
+    return value;
+  };
+
+  redis::TDigestSnapshot snapshot;
+  auto &data = snapshot.data;
+  auto compression = GET_OR_RET(load_double());
+  if (compression < 1 || compression > redis::kTDigestMaxCompression || compression != std::trunc(compression)) {
+    return {Status::NotOK, "invalid TDigest compression"};
+  }
+  data.delta = static_cast<uint64_t>(compression);
+  data.min = GET_OR_RET(load_double());
+  data.max = GET_OR_RET(load_double());
+  auto capacity = GET_OR_RET(load_uint());
+  auto nodes = GET_OR_RET(load_uint());
+  auto unmerged = GET_OR_RET(load_uint());
+  if (capacity != data.delta * 6 + 10 || nodes > capacity || (nodes && data.min > data.max)) {
+    return {Status::NotOK, "invalid TDigest node counts or range"};
+  }
+  snapshot.merge_times = GET_OR_RET(load_uint());
+  data.total_weight = GET_OR_RET(load_double());
+  auto unmerged_weight = GET_OR_RET(load_double());
+  // RedisBloom 8.0 can leave a single sample unmerged. Only its extrema are serialized.
+  if (nodes == 0 && data.total_weight == 0 && unmerged == 1 && unmerged_weight == 1 && data.min == data.max) {
+    if (GET_OR_RET(stream_->ReadByte()) != RDBModuleEOF) return {Status::NotOK, "invalid TDigest payload"};
+    data.centroids.emplace_back(data.min, 1);
+    data.total_weight = 1;
+    ++snapshot.merge_times;
+    return snapshot;
+  }
+  if (unmerged != 0 || unmerged_weight != 0 || data.total_weight < 0 || data.total_weight >= 0x1p63) {
+    return {Status::NotOK, "invalid TDigest weight"};
+  }
+
+  // RedisBloom writes all means first, followed by all weights.
+  GET_OR_RET(stream_->EnsureRemainingBytes(nodes * 2 * (1 + sizeof(double)) + 1));
+  data.centroids.resize(nodes);
+  double previous = data.min;
+  for (auto &c : data.centroids) {
+    c.mean = GET_OR_RET(load_double());
+    if (c.mean < previous || c.mean > data.max) return {Status::NotOK, "invalid TDigest centroid mean"};
+    previous = c.mean;
+  }
+  double weight = 0;
+  for (auto &c : data.centroids) {
+    c.weight = GET_OR_RET(load_double());
+    if (c.weight < 1 || c.weight != std::trunc(c.weight)) return {Status::NotOK, "invalid TDigest centroid weight"};
+    weight += c.weight;
+  }
+  if (weight != data.total_weight || GET_OR_RET(stream_->ReadByte()) != RDBModuleEOF) {
+    return {Status::NotOK, "invalid TDigest payload"};
+  }
+  return snapshot;
 }
 
 Status RDB::RdbSaveLen(uint64_t len) {

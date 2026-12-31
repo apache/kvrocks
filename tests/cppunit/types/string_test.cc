@@ -614,6 +614,62 @@ TEST_F(RedisStringTest, LCS) {
                    std::get<StringLCSIdxResult>(rst));
 }
 
+TEST_F(RedisStringTest, LCSIndexTies) {
+  // Both alignments spell "ab", but only the second has a contiguous match across the midpoint.
+  const std::string prefix(512, 'x');
+  const std::string suffix(511, 'x');
+  ASSERT_TRUE(string_->Set(*ctx_, "b", std::string(512, 'y') + "aab").ok());
+
+  StringLCSResult result;
+  ASSERT_TRUE(string_->Set(*ctx_, "a", prefix + "axb" + suffix).ok());
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {StringLCSType::IDX}, &result).ok());
+  const auto &separate = std::get<StringLCSIdxResult>(result);
+  EXPECT_EQ(2, separate.len);
+  ASSERT_EQ(2, separate.matches.size());
+  EXPECT_EQ(514, separate.matches[0].a.start);
+  EXPECT_EQ(514, separate.matches[0].b.start);
+  EXPECT_EQ(512, separate.matches[1].a.start);
+  EXPECT_EQ(512, separate.matches[1].b.start);
+
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {StringLCSType::IDX, 2}, &result).ok());
+  const auto &filtered = std::get<StringLCSIdxResult>(result);
+  EXPECT_EQ(2, filtered.len);
+  EXPECT_TRUE(filtered.matches.empty());
+
+  ASSERT_TRUE(string_->Set(*ctx_, "a", prefix + "abx" + suffix).ok());
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {StringLCSType::IDX, 2}, &result).ok());
+  const auto &together = std::get<StringLCSIdxResult>(result);
+  EXPECT_EQ(2, together.len);
+  ASSERT_EQ(1, together.matches.size());
+  const auto &match = together.matches.front();
+  EXPECT_EQ(512, match.a.start);
+  EXPECT_EQ(513, match.a.end);
+  EXPECT_EQ(513, match.b.start);
+  EXPECT_EQ(514, match.b.end);
+  EXPECT_EQ(2, match.match_len);
+}
+
+TEST_F(RedisStringTest, LCSRespectsTableSizeLimit) {
+  // Two 511-byte strings need exactly 1 MiB for the full table, including the empty prefixes.
+  config_.proto_max_bulk_len = 1024 * 1024;
+  const std::string value(511, 'a');
+  ASSERT_TRUE(string_->Set(*ctx_, "a", value).ok());
+  ASSERT_TRUE(string_->Set(*ctx_, "b", value).ok());
+
+  StringLCSResult result;
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {StringLCSType::LEN}, &result).ok());
+  EXPECT_EQ(value.size(), std::get<uint32_t>(result));
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {}, &result).ok());
+  EXPECT_EQ(value, std::get<std::string>(result));
+  ASSERT_TRUE(string_->LCS(*ctx_, "a", "b", {StringLCSType::IDX}, &result).ok());
+  EXPECT_EQ(value.size(), std::get<StringLCSIdxResult>(result).len);
+
+  ASSERT_TRUE(string_->Set(*ctx_, "b", value + "a").ok());
+  for (auto type : {StringLCSType::NONE, StringLCSType::LEN, StringLCSType::IDX}) {
+    EXPECT_TRUE(string_->LCS(*ctx_, "a", "b", {type}, &result).IsAborted());
+  }
+}
+
 TEST_F(RedisStringTest, SetIFDEQ) {
   std::string key = "ifdeq-key";
   std::string value = "hello";

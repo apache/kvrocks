@@ -737,6 +737,12 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 	})
 
 	t.Run("SETRANGE with offset + value length too large", func(t *testing.T) {
+		original, err := rdb.ConfigGet(ctx, "proto-max-bulk-len").Result()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, rdb.ConfigSet(ctx, "proto-max-bulk-len", original["proto-max-bulk-len"]).Err())
+		})
+
 		protoMaxBulkLen := int64(1024 * 1024)
 		require.NoError(t, rdb.ConfigSet(ctx, "proto-max-bulk-len", strconv.FormatInt(protoMaxBulkLen, 10)).Err())
 		require.ErrorContains(t, rdb.SetRange(ctx, "setrange_out_of_range", protoMaxBulkLen, "world").Err(),
@@ -1198,7 +1204,18 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 	t.Run("LCS len", func(t *testing.T) {
 		require.NoError(t, rdb.Set(ctx, "virus1", rna1, 0).Err())
 		require.NoError(t, rdb.Set(ctx, "virus2", rna2, 0).Err())
-		require.Equal(t, int64(len(rnalcs)), rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2", Len: true}).Val().Len)
+		result, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2", Len: true}).Result()
+		require.NoError(t, err)
+		require.Equal(t, int64(len(rnalcs)), result.Len)
+	})
+
+	t.Run("LCS len with repeated binary bytes", func(t *testing.T) {
+		require.NoError(t, rdb.MSet(ctx, "lcs-short", "a\x00\x00", "lcs-long", "baaa\x00").Err())
+		for _, keys := range [][2]string{{"lcs-short", "lcs-long"}, {"lcs-long", "lcs-short"}} {
+			result, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: keys[0], Key2: keys[1], Len: true}).Result()
+			require.NoError(t, err)
+			require.Equal(t, int64(2), result.Len)
+		}
 	})
 
 	t.Run("LCS indexes", func(t *testing.T) {
@@ -1275,6 +1292,31 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 		}, matches)
 	})
 
+	t.Run("LCS breaks ties in key order", func(t *testing.T) {
+		short := strings.Repeat("x", 512) + "ab"
+		long := strings.Repeat("y", 512) + "ba" + strings.Repeat("y", 512)
+		require.NoError(t, rdb.MSet(ctx, "short", short, "long", long).Err())
+		forward, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: "short", Key2: "long"}).Result()
+		require.NoError(t, err)
+		require.Equal(t, "b", forward.MatchString)
+		backward, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: "long", Key2: "short"}).Result()
+		require.NoError(t, err)
+		require.Equal(t, "a", backward.MatchString)
+	})
+
+	t.Run("LCS merges adjacent matches before filtering", func(t *testing.T) {
+		value := strings.Repeat("a", 1024)
+		require.NoError(t, rdb.MSet(ctx, "a", value, "b", value+"a").Err())
+		result, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: "a", Key2: "b", Idx: true, WithMatchLen: true, MinMatchLen: 1024}).Result()
+		require.NoError(t, err)
+		require.Equal(t, int64(1024), result.Len)
+		require.Equal(t, []redis.LCSMatchedPosition{{
+			Key1:     redis.LCSPosition{Start: 0, End: 1023},
+			Key2:     redis.LCSPosition{Start: 1, End: 1024},
+			MatchLen: 1024,
+		}}, result.Matches)
+	})
+
 	t.Run("LCS empty", func(t *testing.T) {
 		require.NoError(t, rdb.Set(ctx, "virus1", rna1, 0).Err())
 		require.NoError(t, rdb.Set(ctx, "virus2", "", 0).Err())
@@ -1284,7 +1326,9 @@ func testString(t *testing.T, configs util.KvrocksServerConfigs) {
 		require.Equal(t, "", rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus2", Key2: "virus1"}).Val().MatchString)
 		require.Equal(t, "", rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus2", Key2: "virus2"}).Val().MatchString)
 
-		require.Equal(t, int64(0), rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2"}).Val().Len)
+		result, err := rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2", Len: true}).Result()
+		require.NoError(t, err)
+		require.Zero(t, result.Len)
 		require.Equal(t, []redis.LCSMatchedPosition{}, rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2", Idx: true}).Val().Matches)
 		require.Equal(t, []redis.LCSMatchedPosition{}, rdb.LCS(ctx, &redis.LCSQuery{Key1: "virus1", Key2: "virus2", Idx: true, WithMatchLen: true}).Val().Matches)
 	})

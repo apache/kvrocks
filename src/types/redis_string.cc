@@ -20,11 +20,16 @@
 
 #include "redis_string.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "common/string_util.h"
 #include "parse_util.h"
@@ -622,6 +627,184 @@ rocksdb::Status String::CAD(engine::Context &ctx, const std::string &user_key, c
   return rocksdb::Status::OK();
 }
 
+namespace {
+
+// Limit the full table to 1 MiB, including the empty prefixes.
+constexpr size_t kLCSTableMaxCells = 256 * 1024;
+
+void ComputeLCSRow(std::string_view a, std::string_view b, std::vector<uint32_t> &row) {
+  row.assign(b.size() + 1, 0);
+  for (char c : a) {
+    uint32_t diagonal = 0;
+    for (size_t j = 1; j <= b.size(); ++j) {
+      // row[j - 1] is already in the current row. Save the old row[j] for the next diagonal.
+      const uint32_t above = row[j];
+      row[j] = c == b[j - 1] ? diagonal + 1 : std::max(above, row[j - 1]);
+      diagonal = above;
+    }
+  }
+}
+
+uint32_t LCSLength(std::string_view a, std::string_view b) {
+  if (a.size() < b.size()) std::swap(a, b);
+  if (b.empty()) return 0;
+
+  std::vector<uint32_t> row;
+  ComputeLCSRow(a, b, row);
+  return row.back();
+}
+
+// Hirschberg-style reconstruction with the same tie-breaking as full-table traceback.
+// Each split halves the longer input and uses two rows over the shorter one.
+class LCSTraceback {
+ public:
+  LCSTraceback(StringLCSResult *result, int64_t min_match_len)
+      : text_(std::get_if<std::string>(result)),
+        indexes_(std::get_if<StringLCSIdxResult>(result)),
+        min_match_len_(min_match_len) {}
+
+  void Run(std::string_view a, std::string_view b) {
+    trace(a, b, 0, 0);
+    if (text_) {
+      std::reverse(text_->begin(), text_->end());
+    } else {
+      emitRange();
+    }
+  }
+
+ private:
+  void emitRange() {
+    if (range_.match_len > 0 && range_.match_len >= min_match_len_) {
+      indexes_->matches.push_back(range_);
+    }
+  }
+
+  void match(uint32_t i, uint32_t j, char c) {
+    if (text_) {
+      text_->push_back(c);
+      return;
+    }
+    ++indexes_->len;
+    // A contiguous match can span several subproblems. Filter only completed ranges.
+    if (range_.match_len > 0 && range_.a.start == i + 1 && range_.b.start == j + 1) {
+      --range_.a.start;
+      --range_.b.start;
+      ++range_.match_len;
+    } else {
+      emitRange();
+      range_ = {{i, i}, {j, j}, 1};
+    }
+  }
+
+  void traceTable(std::string_view a, std::string_view b, uint32_t a_start, uint32_t b_start) {
+    const auto alen = static_cast<uint32_t>(a.size());
+    const auto blen = static_cast<uint32_t>(b.size());
+    dp_.assign((alen + 1) * (blen + 1), 0);
+    auto lcs = [&](uint32_t i, uint32_t j) -> uint32_t & { return dp_[i * (blen + 1) + j]; };
+
+    for (uint32_t i = 1; i <= alen; ++i) {
+      for (uint32_t j = 1; j <= blen; ++j) {
+        lcs(i, j) = a[i - 1] == b[j - 1] ? lcs(i - 1, j - 1) + 1 : std::max(lcs(i - 1, j), lcs(i, j - 1));
+      }
+    }
+
+    if (text_) text_->reserve(dp_.back());
+    uint32_t i = alen;
+    uint32_t j = blen;
+    while (i > 0 && j > 0) {
+      if (a[i - 1] == b[j - 1]) {
+        --i;
+        --j;
+        match(a_start + i, b_start + j, a[i]);
+      } else if (lcs(i - 1, j) > lcs(i, j - 1)) {
+        --i;
+      } else {
+        --j;
+      }
+    }
+  }
+
+  struct Split {
+    uint32_t i;
+    uint32_t j;
+    uint32_t length;
+  };
+
+  Split findSplit(std::string_view a, std::string_view b) {
+    const bool transposed = a.size() < b.size();
+    if (transposed) std::swap(a, b);
+    const auto mid = static_cast<uint32_t>(a.size() / 2);
+    ComputeLCSRow(a.substr(0, mid), b, dp_);
+
+    // Each cell below the middle row inherits the column where its traceback first reaches that row.
+    // Scores alone cannot distinguish tied splits with different IDX offsets.
+    origins_.resize(b.size() + 1);
+    std::iota(origins_.begin(), origins_.end(), 0U);
+    for (char c : a.substr(mid)) {
+      uint32_t diagonal = 0;
+      uint32_t diagonal_origin = 0;
+      uint32_t left = 0;
+      uint32_t left_origin = 0;
+      for (size_t j = 1; j <= b.size(); ++j) {
+        const uint32_t above = dp_[j];
+        const uint32_t above_origin = origins_[j];
+        if (c == b[j - 1]) {
+          left = diagonal + 1;
+          left_origin = diagonal_origin;
+        } else {
+          // The original traceback goes left on ties. After transposition it must go up.
+          const bool take_above = transposed ? above >= left : above > left;
+          if (take_above) left_origin = above_origin;
+          left = std::max(above, left);
+        }
+        dp_[j] = left;
+        origins_[j] = left_origin;
+        diagonal = above;
+        diagonal_origin = above_origin;
+      }
+    }
+
+    const uint32_t column = origins_.back();
+    return transposed ? Split{column, mid, dp_.back()} : Split{mid, column, dp_.back()};
+  }
+
+  void trace(std::string_view a, std::string_view b, uint32_t a_start, uint32_t b_start) {
+    if (a.empty() || b.empty()) return;
+    if (a.size() == 1) {
+      auto j = b.rfind(a.front());
+      if (j != std::string_view::npos) match(a_start, b_start + static_cast<uint32_t>(j), a.front());
+      return;
+    }
+    if (b.size() == 1) {
+      auto i = a.rfind(b.front());
+      if (i != std::string_view::npos) match(a_start + static_cast<uint32_t>(i), b_start, b.front());
+      return;
+    }
+    if ((a.size() + 1) * (b.size() + 1) <= kLCSTableMaxCells) {
+      traceTable(a, b, a_start, b_start);
+      return;
+    }
+
+    const auto [i, j, length] = findSplit(a, b);
+    if (length == 0) return;
+    if (text_) text_->reserve(length);
+
+    // Visit the suffix first to preserve the reverse order of IDX ranges.
+    trace(a.substr(i), b.substr(j), a_start + i, b_start + j);
+    trace(a.substr(0, i), b.substr(0, j), a_start, b_start);
+  }
+
+  std::string *text_;
+  StringLCSIdxResult *indexes_;
+  int64_t min_match_len_;
+  StringLCSMatchedRange range_{{}, {}, 0};
+  // Reuse the score row as the full table at the leaves.
+  std::vector<uint32_t> dp_;
+  std::vector<uint32_t> origins_;
+};
+
+}  // namespace
+
 rocksdb::Status String::LCS(engine::Context &ctx, const std::string &user_key1, const std::string &user_key2,
                             StringLCSArgs args, StringLCSResult *rst) {
   if (args.type == StringLCSType::LEN) {
@@ -653,124 +836,20 @@ rocksdb::Status String::LCS(engine::Context &ctx, const std::string &user_key1, 
     return rocksdb::Status::InvalidArgument("String too long for LCS");
   }
 
-  // Compute the LCS using the vanilla dynamic programming technique of
-  // building a table of LCS(x, y) substrings.
   auto alen = static_cast<uint32_t>(a.length());
   auto blen = static_cast<uint32_t>(b.length());
 
-  // Allocate the LCS table.
-  uint64_t dp_size = (alen + 1) * (blen + 1);
-  uint64_t bulk_size = dp_size * sizeof(uint32_t);
-  if (bulk_size > storage_->GetConfig()->proto_max_bulk_len || bulk_size / dp_size != sizeof(uint32_t)) {
+  // Keep the full-table limit for all modes since the amount of work is still quadratic.
+  const uint64_t dp_size = (alen + 1ULL) * (blen + 1ULL);
+  if (dp_size > storage_->GetConfig()->proto_max_bulk_len / sizeof(uint32_t)) {
     return rocksdb::Status::Aborted("Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
   }
-  std::vector<uint32_t> dp(dp_size, 0);
-  auto lcs = [&dp, blen](const uint32_t i, const uint32_t j) -> uint32_t & { return dp[i * (blen + 1) + j]; };
 
-  // Start building the LCS table.
-  for (uint32_t i = 1; i <= alen; i++) {
-    for (uint32_t j = 1; j <= blen; j++) {
-      if (a[i - 1] == b[j - 1]) {
-        // The len LCS (and the LCS itself) of two
-        // sequences with the same final character, is the
-        // LCS of the two sequences without the last char
-        // plus that last char.
-        lcs(i, j) = lcs(i - 1, j - 1) + 1;
-      } else {
-        // If the last character is different, take the longest
-        // between the LCS of the first string and the second
-        // minus the last char, and the reverse.
-        lcs(i, j) = std::max(lcs(i - 1, j), lcs(i, j - 1));
-      }
-    }
-  }
-
-  uint32_t idx = lcs(alen, blen);
-
-  // Only compute the length of LCS.
   if (auto result = std::get_if<uint32_t>(rst)) {
-    *result = idx;
-    return rocksdb::Status::OK();
+    *result = LCSLength(a, b);
+  } else {
+    LCSTraceback(rst, args.min_match_len).Run(a, b);
   }
-
-  // Store the length of the LCS first if needed.
-  if (auto result = std::get_if<StringLCSIdxResult>(rst)) {
-    result->len = idx;
-  }
-
-  // Allocate when we need to compute the actual LCS string.
-  if (auto result = std::get_if<std::string>(rst)) {
-    result->resize(idx);
-  }
-
-  uint32_t i = alen;
-  uint32_t j = blen;
-  uint32_t a_range_start = alen;  // alen signals that values are not set.
-  uint32_t a_range_end = 0;
-  uint32_t b_range_start = 0;
-  uint32_t b_range_end = 0;
-  while (i > 0 && j > 0) {
-    bool emit_range = false;
-    if (a[i - 1] == b[j - 1]) {
-      // If there is a match, store the character if needed.
-      // And reduce the indexes to look for a new match.
-      if (auto result = std::get_if<std::string>(rst)) {
-        result->at(idx - 1) = a[i - 1];
-      }
-
-      // Track the current range.
-      if (a_range_start == alen) {
-        a_range_start = i - 1;
-        a_range_end = i - 1;
-        b_range_start = j - 1;
-        b_range_end = j - 1;
-      }
-      // Let's see if we can extend the range backward since
-      // it is contiguous.
-      else if (a_range_start == i && b_range_start == j) {
-        a_range_start--;
-        b_range_start--;
-      } else {
-        emit_range = true;
-      }
-
-      // Emit the range if we matched with the first byte of
-      // one of the two strings. We'll exit the loop ASAP.
-      if (a_range_start == 0 || b_range_start == 0) {
-        emit_range = true;
-      }
-      idx--;
-      i--;
-      j--;
-    } else {
-      // Otherwise reduce i and j depending on the largest
-      // LCS between, to understand what direction we need to go.
-      uint32_t lcs1 = lcs(i - 1, j);
-      uint32_t lcs2 = lcs(i, j - 1);
-      if (lcs1 > lcs2)
-        i--;
-      else
-        j--;
-      if (a_range_start != alen) emit_range = true;
-    }
-
-    // Emit the current range if needed.
-    if (emit_range) {
-      if (auto result = std::get_if<StringLCSIdxResult>(rst)) {
-        uint32_t match_len = a_range_end - a_range_start + 1;
-
-        // Always emit the range when the `min_match_len` is not set.
-        if (args.min_match_len == 0 || match_len >= args.min_match_len) {
-          result->matches.emplace_back(StringLCSRange{a_range_start, a_range_end},
-                                       StringLCSRange{b_range_start, b_range_end}, match_len);
-        }
-      }
-
-      // Restart at the next match.
-      a_range_start = alen;
-    }
-  }
-
   return rocksdb::Status::OK();
 }
 

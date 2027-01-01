@@ -842,7 +842,8 @@ ReplicationThread::CBState ReplicationThread::fullSyncReadCB(bufferevent *bev) {
         auto s = engine::Storage::ReplDataManager::ParseMetaAndSave(storage_, fullsync_meta_id_, input, &meta);
         if (!s.IsOK()) {
           ERROR("[replication] Failed to parse meta and save: {}", s.Msg());
-          return CBState::AGAIN;
+          fullsync_state_ = kFetchMetaID;
+          return CBState::RESTART;
         }
         target_dir = srv_->GetConfig()->backup_sync_dir;
       } else {
@@ -1096,7 +1097,9 @@ Status ReplicationThread::fetchFile(int sock_fd, evbuffer *evbuf, const std::str
       if (data_len < 0) {
         return {Status::NotOK, "read sst file data error"};
       }
-      tmp_file->Append(rocksdb::Slice(data, data_len));
+      if (auto s = tmp_file->Append(rocksdb::Slice(data, data_len)); !s.ok()) {
+        return {Status::NotOK, fmt::format("failed to append tmp file '{}': {}", file, s.ToString())};
+      }
       // Only calculate crc when the expected crc is not 0
       if (crc != 0) {
         tmp_crc = rocksdb::crc32c::Extend(tmp_crc, data, data_len);
@@ -1118,8 +1121,8 @@ Status ReplicationThread::fetchFile(int sock_fd, evbuffer *evbuf, const std::str
   if (crc && crc != tmp_crc) {
     return {Status::NotOK, fmt::format("CRC mismatched, {} was expected but got {}", crc, tmp_crc)};
   }
-  // File is OK, rename to formal name
-  auto s = engine::Storage::ReplDataManager::SwapTmpFile(storage_, dir, file);
+  // Sync, close, and rename to formal name
+  auto s = engine::Storage::ReplDataManager::CommitTmpFile(storage_, dir, file, std::move(tmp_file));
   if (!s.IsOK()) return s;
 
   // Call fetch file callback function

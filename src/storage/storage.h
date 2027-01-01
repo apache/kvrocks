@@ -217,7 +217,7 @@ struct Context;
 
 class Storage {
  public:
-  explicit Storage(Config *config);
+  explicit Storage(Config *config, rocksdb::Env *env = rocksdb::Env::Default());
   ~Storage();
 
   void SetWriteOptions(const Config::RocksDB::WriteOptions &config);
@@ -348,6 +348,8 @@ class Storage {
                                    Storage::ReplDataManager::MetaInfo *meta);
     static std::unique_ptr<rocksdb::WritableFile> NewTmpFile(Storage *storage, const std::string &dir,
                                                              const std::string &repl_file);
+    static Status CommitTmpFile(Storage *storage, const std::string &dir, const std::string &repl_file,
+                                std::unique_ptr<rocksdb::WritableFile> tmp_file);
     static Status SwapTmpFile(Storage *storage, const std::string &dir, const std::string &repl_file);
     static bool FileExists(Storage *storage, const std::string &dir, const std::string &repl_file, uint32_t crc);
   };

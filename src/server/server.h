@@ -41,6 +41,7 @@
 #include <variant>
 #include <vector>
 
+#include "client_admission.h"
 #include "cluster/cluster.h"
 #include "cluster/replication.h"
 #include "cluster/slot_import.h"
@@ -336,8 +337,11 @@ class Server {
   std::string GenerateCursorFromKeyName(const std::string &key_name, CursorType cursor_type, const char *prefix = "");
   std::string GetKeyNameFromCursor(const std::string &cursor, CursorType cursor_type);
 
-  int DecrClientNum();
-  int IncrClientNum();
+  // Admits and counts a new or migrated client, or returns an error if maxclients
+  // (or, for a new normal client, the normal-client cap) is reached.
+  Status AdmitClient(bool is_priority, bool is_new_connection);
+  void ReleaseClient(bool is_priority);
+  void SetMaxClientsReserved(int value) { maxclients_reserved_.store(value, std::memory_order_relaxed); }
   int IncrMonitorClientNum();
   int DecrMonitorClientNum();
   int IncrBlockedClientNum();
@@ -426,9 +430,13 @@ class Server {
 
   // client counters
   std::atomic<uint64_t> client_id_{1};
-  std::atomic<int> connected_clients_{0};
+  ClientAdmission client_admission_;
+  // Published by the maxclients-reserved config callback; accepts don't take the works lock.
+  std::atomic<int> maxclients_reserved_{0};
   std::atomic<int> monitor_clients_{0};
   std::atomic<uint64_t> total_clients_{0};
+  std::atomic<uint64_t> rejected_conns_{0};
+  std::atomic<uint64_t> rejected_priority_conns_{0};
 
   // slave
   std::shared_mutex slave_threads_mu_;

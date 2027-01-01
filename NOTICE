@@ -62,6 +62,9 @@ Files src/types/geohash.*, src/vendor/rand.*, src/storage/scripting.*
 and some utility functions in src/common are modified from Redis.
 The text of the license is included in licenses/LICENSE-redis.txt.
 
+Files src/common/net_util.* are modified from Valkey(https://github.com/valkey-io/valkey).
+The text of the license is included in licenses/LICENSE-valkey.txt.
+
 ================================================================
 MIT licenses
 ================================================================

@@ -26,9 +26,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -794,6 +796,31 @@ TEST_F(RedisHashFieldExpirationEncodingTest, GetFieldsExpireTimeReturnsMissingFo
   auto s = hash_->GetFieldsExpireTime(*ctx_, "hfe-expire-info-missing-key", {"a", "b"}, &results);
   ASSERT_TRUE(s.ok()) << s.ToString();
   EXPECT_EQ(results, (std::vector<int64_t>{-2, -2}));
+}
+
+TEST_F(RedisHashFieldExpirationEncodingTest, RandFieldSkipsExpiredFieldsCountedInMetadata) {
+  const std::string key = "hfe-rand-field";
+  const uint64_t now = util::GetTimeStampMS();
+  createFourStateHash(key, now - 1000, now + 60 * 1000);
+  ASSERT_EQ(hashMetadata(key).size, 4);
+
+  const std::map<std::string, std::string> live_fields = {{"K", "k"}, {"L", "l"}, {"P", "p"}};
+  for (int i = 0; i < 50; i++) {
+    for (int64_t count : {1, 2, 3, 4, -1, -20}) {
+      std::vector<FieldValue> field_values;
+      auto s = hash_->RandField(*ctx_, key, count, &field_values, HashFetchType::kAll);
+      ASSERT_TRUE(s.ok());
+      EXPECT_EQ(field_values.size(), count > 0 ? std::min<int64_t>(count, 3) : -count);
+
+      std::set<std::string> distinct_fields;
+      for (const auto &[field, value] : field_values) {
+        ASSERT_TRUE(live_fields.count(field)) << field;
+        EXPECT_EQ(value, live_fields.at(field));
+        distinct_fields.insert(field);
+      }
+      if (count > 0) EXPECT_EQ(distinct_fields.size(), field_values.size());
+    }
+  }
 }
 
 TEST_F(RedisHashFieldExpirationEncodingTest, GetFieldsExpireTimeCoversPersistentLiveExpiredMissingAndDuplicates) {

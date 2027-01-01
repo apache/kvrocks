@@ -22,6 +22,7 @@
 
 #include <rocksdb/status.h>
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -129,6 +130,9 @@ class Hash : public SubKeyScanner {
   static rocksdb::Status decodeValue(const HashMetadata &metadata, Slice *value, uint64_t *expire = nullptr);
   rocksdb::Status scanAndRepair(engine::Context &ctx, const Slice &ns_key, HashMetadata *metadata, uint64_t now,
                                 uint64_t *size);
+  // Iterate over the fields that are not expired until `on_field` returns false
+  rocksdb::Status forEachField(engine::Context &ctx, const Slice &ns_key, const HashMetadata &metadata,
+                               const std::function<bool(const Slice &field, const Slice &value)> &on_field);
 
   friend struct FieldValueRetriever;
 };

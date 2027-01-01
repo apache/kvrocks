@@ -1237,6 +1237,15 @@ rocksdb::Status Hash::GetAll(engine::Context &ctx, const Slice &user_key, std::v
   rocksdb::Status s = getMetadata(ctx, ns_key, &metadata);
   if (!s.ok()) return s.IsNotFound() ? rocksdb::Status::OK() : s;
 
+  return forEachField(ctx, ns_key, metadata, [field_values, type](const Slice &field, const Slice &value) {
+    field_values->emplace_back(type == HashFetchType::kOnlyValue ? "" : field.ToString(),
+                               type == HashFetchType::kOnlyKey ? "" : value.ToString());
+    return true;
+  });
+}
+
+rocksdb::Status Hash::forEachField(engine::Context &ctx, const Slice &ns_key, const HashMetadata &metadata,
+                                   const std::function<bool(const Slice &field, const Slice &value)> &on_field) {
   std::string prefix_key = InternalKey(ns_key, "", metadata.version, storage_->IsSlotIdEncoded()).Encode();
   std::string next_version_prefix_key =
       InternalKey(ns_key, "", metadata.version + 1, storage_->IsSlotIdEncoded()).Encode();
@@ -1247,24 +1256,16 @@ rocksdb::Status Hash::GetAll(engine::Context &ctx, const Slice &user_key, std::v
 
   auto iter = util::UniqueIterator(ctx, read_options);
   for (iter->Seek(prefix_key); iter->Valid() && iter->key().starts_with(prefix_key); iter->Next()) {
-    HashFieldState state;
-    s = DecodeFieldState(metadata, Slice(iter->value()), util::GetTimeStampMS(), HashFieldDecodeMode::kWithValue,
-                         &state);
+    Slice value = iter->value();
+    uint64_t expire = 0;
+    auto s = metadata.DecodeSubkeyValue(&value, &expire);
     if (!s.ok()) return s;
-    if (state.kind == HashFieldStateKind::kExpiredTTLPhysical) {
-      continue;
-    }
-    if (type == HashFetchType::kOnlyKey) {
-      InternalKey ikey(iter->key(), storage_->IsSlotIdEncoded());
-      field_values->emplace_back(ikey.GetSubKey().ToString(), "");
-    } else if (type == HashFetchType::kOnlyValue) {
-      field_values->emplace_back("", std::move(state.value));
-    } else {
-      InternalKey ikey(iter->key(), storage_->IsSlotIdEncoded());
-      field_values->emplace_back(ikey.GetSubKey().ToString(), std::move(state.value));
-    }
+    if (IsFieldExpired(expire, util::GetTimeStampMS())) continue;
+
+    InternalKey ikey(iter->key(), storage_->IsSlotIdEncoded());
+    if (!on_field(ikey.GetSubKey(), value)) break;
   }
-  return rocksdb::Status::OK();
+  return iter->status();
 }
 
 rocksdb::Status Hash::Scan(engine::Context &ctx, const Slice &user_key, const std::string &cursor, uint64_t limit,
@@ -1328,13 +1329,15 @@ rocksdb::Status Hash::RandField(engine::Context &ctx, const Slice &user_key, int
   rocksdb::Status s = getMetadata(ctx, ns_key, &metadata);
   if (!s.ok()) return s;
 
-  std::vector<FieldValue> samples;
-  // TODO: Getting all values in Hash might be heavy, consider lazy-loading these values later
   if (count == 0) return rocksdb::Status::OK();
   s = ExtractRandMemberFromSet<FieldValue>(
-      unique, count,
-      [this, user_key, type, &ctx](std::vector<FieldValue> *elements) {
-        return this->GetAll(ctx, user_key, elements, type);
+      unique, count, metadata.size,
+      [&](const auto &visit) {
+        return forEachField(ctx, ns_key, metadata, [&visit, type](const Slice &field, const Slice &value) {
+          return visit([&field, &value, type] {
+            return FieldValue(field.ToString(), type == HashFetchType::kOnlyKey ? "" : value.ToString());
+          });
+        });
       },
       field_values);
   if (!s.ok()) {
@@ -1347,7 +1350,7 @@ rocksdb::Status Hash::RandField(engine::Context &ctx, const Slice &user_key, int
     case HashFetchType::kAll:
       break;
     case HashFetchType::kOnlyKey: {
-      // GetAll should only fetching the key, checking all the values is empty
+      // Only the keys should be fetched, checking all the values is empty
       for (const FieldValue &value : *field_values) {
         CHECK(value.value.empty());
       }

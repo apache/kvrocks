@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -140,6 +141,10 @@ class ZSet : public SubKeyScanner {
                              std::vector<MemberScore> *member_scores);
 
  private:
+  // Iterate over the members in score order until `on_member` returns false
+  rocksdb::Status forEachMemberScore(engine::Context &ctx, const Slice &ns_key, const ZSetMetadata &metadata,
+                                     const std::function<bool(const Slice &member, double score)> &on_member);
+
   rocksdb::ColumnFamilyHandle *score_cf_handle_;
 };
 

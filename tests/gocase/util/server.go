@@ -176,10 +176,24 @@ func (s *KvrocksServer) Start() {
 
 	c := redis.NewClient(&redis.Options{Addr: s.addr.String()})
 	defer func() { require.NoError(s.t, c.Close()) }()
+
+	proc, err := process.NewProcess(int32(cmd.Process.Pid))
+	require.NoError(s.t, err)
+
+	var status []string
+	var pingErr error
 	require.Eventually(s.t, func() bool {
-		err := c.Ping(context.Background()).Err()
-		return err == nil || err.Error() == "NOAUTH Authentication required."
+		pingErr = c.Ping(context.Background()).Err()
+		status, _ = proc.Status()
+		return pingErr == nil || pingErr.Error() == "NOAUTH Authentication required." || slices.Contains(status, process.Zombie)
 	}, time.Minute, time.Second)
+	require.NotContains(s.t, status, process.Zombie, "Kvrocks has been unexpectedly exited while starting server")
+
+	if pingErr == nil {
+		info, err := c.Info(context.Background(), "server").Result()
+		require.NoError(s.t, err)
+		require.Contains(s.t, info, fmt.Sprintf("process_id:%d\r\n", cmd.Process.Pid), "connected to unexpected Kvrocks process after restart")
+	}
 
 	s.cmd = cmd
 	s.clean = func(keepDir bool) {

@@ -20,6 +20,7 @@
 
 #include "redis_reply.h"
 
+#include <algorithm>
 #include <map>
 #include <numeric>
 
@@ -46,7 +47,13 @@ std::string SimpleString(std::string_view data) {
   return res;
 }
 
-std::string Error(const Status &s) { return RESP_PREFIX_ERROR + StatusToRedisErrorMsg(s) + CRLF; }
+std::string Error(const Status &s) {
+  std::string msg = StatusToRedisErrorMsg(s);
+  // An error reply ends at the first CR or LF, so a message that repeats a client's argument
+  // must not contain them, or the client reads the rest as the next reply. Redis does the same.
+  std::replace_if(msg.begin(), msg.end(), [](char c) { return c == '\r' || c == '\n'; }, ' ');
+  return RESP_PREFIX_ERROR + msg + CRLF;
+}
 
 std::string StatusToRedisErrorMsg(const Status &s) {
   CHECK(!s.IsOK());

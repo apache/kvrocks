@@ -150,6 +150,16 @@ func TestProtocolNetwork(t *testing.T) {
 		c.MustMatch(t, "invalid multibulk length")
 	})
 
+	t.Run("error replies replace CR and LF from the arguments with spaces", func(t *testing.T) {
+		c := srv.NewTCPClient()
+		defer func() { require.NoError(t, c.Close()) }()
+		require.NoError(t, c.WriteArgs("nosuchcmd", "a\r\nb", "c\nd"))
+		c.MustRead(t, "-ERR unknown command `nosuchcmd`, with args beginning with: `a  b`, `c d`")
+		// the connection is still in step: the next reply belongs to the next command
+		require.NoError(t, c.WriteArgs("ping"))
+		c.MustRead(t, "+PONG")
+	})
+
 	t.Run("command type should return the simple string", func(t *testing.T) {
 		c := srv.NewTCPClient()
 		defer func() { require.NoError(t, c.Close()) }()

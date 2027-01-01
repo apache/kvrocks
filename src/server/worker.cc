@@ -394,24 +394,30 @@ void Worker::MigrateConnection(Worker *target, redis::Connection *conn) {
   if (!target || !conn) return;
 
   auto bev = conn->GetBufferEvent();
+  // Hold the bufferevent lock across the eligibility checks, detach, and event_base
+  // switch so a deferred read callback cannot be queued or race during migration.
+  bufferevent_lock(bev);
   // disable read/write event to prevent the connection from being processed during migration
   bufferevent_disable(bev, EV_READ | EV_WRITE);
-  // We cannot migrate the connection if it has a running command
-  // since it will cause data race since the old worker may still process the command.
-  if (!conn->CanMigrate()) {
+  // We cannot migrate the connection if it has a running command or unread input,
+  // because a deferred read callback may already be queued on the old event loop.
+  if (!conn->CanMigrate() || evbuffer_get_length(bufferevent_get_input(bev)) > 0) {
     bufferevent_enable(bev, EV_READ | EV_WRITE);
+    bufferevent_unlock(bev);
     return;
   }
   // Paused connections are not migrated; they will be closed when the worker stops.
   // Only re-enable WRITE here; READ must remain disabled to preserve the paused state.
   if (conn->IsPaused()) {
     bufferevent_enable(bev, EV_WRITE);
+    bufferevent_unlock(bev);
     return;
   }
 
   // remove the connection from current worker
   DetachConnection(conn);
   if (!target->AddConnection(conn).IsOK()) {
+    bufferevent_unlock(bev);
     conn->Close();
     return;
   }
@@ -420,6 +426,7 @@ void Worker::MigrateConnection(Worker *target, redis::Connection *conn) {
   // SetOwner before bufferevent_enable so callbacks see the correct owner.
   conn->SetOwner(target);
   bufferevent_enable(bev, EV_READ | EV_WRITE);
+  bufferevent_unlock(bev);
 }
 
 void Worker::DetachConnection(redis::Connection *conn) {

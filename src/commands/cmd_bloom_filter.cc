@@ -18,6 +18,8 @@
  *
  */
 
+#include <cmath>
+
 #include "command_parser.h"
 #include "commander.h"
 #include "error_constants.h"
@@ -46,7 +48,7 @@ class CommandBFReserve : public Commander {
       return {Status::RedisParseErr, errBadErrorRate};
     }
     error_rate_ = *parse_error_rate;
-    if (error_rate_ >= 1 || error_rate_ <= 0) {
+    if (!std::isfinite(error_rate_) || error_rate_ >= 1 || error_rate_ <= 0) {
       return {Status::RedisParseErr, errInvalidErrorRate};
     }
 
@@ -189,7 +191,8 @@ class CommandBFInsert : public Commander {
           return {Status::RedisParseErr, errBadErrorRate};
         }
         insert_options_.error_rate = parse_error_rate.GetValue();
-        if (insert_options_.error_rate >= 1 || insert_options_.error_rate <= 0) {
+        if (!std::isfinite(insert_options_.error_rate) || insert_options_.error_rate >= 1 ||
+            insert_options_.error_rate <= 0) {
           return {Status::RedisParseErr, errInvalidErrorRate};
         }
       } else if (parser.EatEqICase("nocreate")) {

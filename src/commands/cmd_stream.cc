@@ -748,7 +748,7 @@ class CommandXInfo : public Commander {
       if (info.first_entry) {
         output->append(redis::MultiLen(2));
         output->append(redis::BulkString(info.first_entry->key));
-        output->append(conn->MultiBulkString(info.first_entry->values));
+        output->append(redis::ArrayOfBulkStrings(info.first_entry->values));
       } else {
         output->append(conn->NilString());
       }
@@ -756,7 +756,7 @@ class CommandXInfo : public Commander {
       if (info.last_entry) {
         output->append(redis::MultiLen(2));
         output->append(redis::BulkString(info.last_entry->key));
-        output->append(conn->MultiBulkString(info.last_entry->values));
+        output->append(redis::ArrayOfBulkStrings(info.last_entry->values));
       } else {
         output->append(conn->NilString());
       }
@@ -1623,7 +1623,7 @@ class CommandXReadGroup : public Commander,
           output->append(conn->NilString());
           continue;
         }
-        output->append(conn->MultiBulkString(entry.values));
+        output->append(redis::ArrayOfBulkStrings(entry.values));
       }
       ++id;
     }

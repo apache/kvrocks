@@ -707,7 +707,7 @@ class CommandHKeys : public Commander {
     for (const auto &fv : field_values) {
       keys.emplace_back(fv.field);
     }
-    *output = conn->MultiBulkString(keys);
+    *output = redis::ArrayOfBulkStrings(keys);
 
     return Status::OK();
   }

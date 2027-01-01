@@ -239,7 +239,7 @@ class CommandPubSub : public Commander {
       } else {
         srv->GetSChannelsByPattern(pattern_, &channels);
       }
-      *output = conn->MultiBulkString(channels);
+      *output = redis::ArrayOfBulkStrings(channels);
       return Status::OK();
     }
 

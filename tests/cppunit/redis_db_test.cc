@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "cluster/redis_slot.h"
+#include "storage/redis_metadata.h"
 #include "test_base.h"
 #include "types/redis_string.h"
 
@@ -153,4 +155,119 @@ TEST(DatabaseScanTest, ScanAfterDeletingCursorKey) {
 TEST(DatabaseScanTest, ScanDeletingOnlyCursorWithoutPrefix) {
   RunScanDeletingOnlyCursorKeyTest(false);
   RunScanDeletingOnlyCursorKeyTest(true);
+}
+
+namespace {
+
+std::string MakeKeyForSlot(int target_slot) {
+  for (int i = 0;; i++) {
+    std::string tag = "s" + std::to_string(i);
+    if (GetSlotIdFromKey(tag) == target_slot) {
+      return "{" + tag + "}key";
+    }
+  }
+}
+
+struct DeleteRangeOp {
+  uint32_t cf_id;
+  std::string begin;
+  std::string end;
+};
+
+class DeleteRangeCollector : public rocksdb::WriteBatch::Handler {
+ public:
+  rocksdb::Status DeleteRangeCF(uint32_t column_family_id, const rocksdb::Slice &begin_key,
+                                const rocksdb::Slice &end_key) override {
+    ops_.push_back({column_family_id, begin_key.ToString(), end_key.ToString()});
+    return rocksdb::Status::OK();
+  }
+
+  const std::vector<DeleteRangeOp> &Ops() const { return ops_; }
+
+ private:
+  std::vector<DeleteRangeOp> ops_;
+};
+
+}  // namespace
+
+TEST(DatabaseSlotClearTest, ClearKeysOfSlotRanges) {
+  const std::string db_dir = "test_clear_keys_of_slot_ranges";
+  std::error_code ec;
+  std::filesystem::remove_all(db_dir, ec);
+  ASSERT_FALSE(ec);
+
+  Config config;
+  config.db_dir = db_dir;
+  config.slot_id_encoded = false;
+
+  auto cleanup = MakeDBDirCleanup(db_dir);
+  auto storage = std::make_unique<engine::Storage>(&config);
+  ASSERT_TRUE(storage->Open().IsOK());
+
+  engine::Context ctx(storage.get());
+  redis::String string_db(storage.get(), kDefaultNamespace);
+  redis::String other_ns_db(storage.get(), "other_ns");
+
+  // Fails when slot_id_encoded is disabled.
+  EXPECT_TRUE(string_db.ClearKeysOfSlotRanges(ctx, kDefaultNamespace, {{0, 1}}).IsAborted());
+
+  config.slot_id_encoded = true;
+
+  // Empty input is a no-op with no WAL write.
+  auto seq_before = storage->LatestSeqNumber();
+  EXPECT_TRUE(string_db.ClearKeysOfSlotRanges(ctx, kDefaultNamespace, {}).ok());
+  EXPECT_EQ(storage->LatestSeqNumber(), seq_before);
+
+  const std::vector<int> slots_to_clear = {5, 7, 10, 11, 12, 19, 20, 21, kClusterSlots - 1};
+  const std::vector<int> slots_to_keep = {4, 13, 18, 22, kClusterSlots - 2};
+  for (int slot : slots_to_clear) {
+    ASSERT_TRUE(string_db.Set(ctx, MakeKeyForSlot(slot), "v").ok());
+  }
+  for (int slot : slots_to_keep) {
+    ASSERT_TRUE(string_db.Set(ctx, MakeKeyForSlot(slot), "v").ok());
+  }
+  ASSERT_TRUE(other_ns_db.Set(ctx, MakeKeyForSlot(5), "v").ok());
+
+  // Invalid slot range is rejected without modifying storage.
+  EXPECT_TRUE(string_db.ClearKeysOfSlotRanges(ctx, kDefaultNamespace, {{5, 7}, {10, 8}}).IsInvalidArgument());
+  EXPECT_TRUE(string_db.ClearKeysOfSlotRanges(ctx, kDefaultNamespace, {{0, kClusterSlots}}).IsInvalidArgument());
+  EXPECT_TRUE(string_db.ClearKeysOfSlotRanges(ctx, kDefaultNamespace, {{-1, 0}}).IsInvalidArgument());
+  std::string val;
+  EXPECT_TRUE(string_db.Get(ctx, MakeKeyForSlot(5), &val).ok());
+
+  // Unsorted, overlapping, contained, adjacent, and disjoint ranges are merged and written in one WriteBatch.
+  seq_before = storage->LatestSeqNumber();
+  auto s = string_db.ClearKeysOfSlotRanges(
+      ctx, kDefaultNamespace, {{8, 12}, {5, 7}, {9, 10}, {20, 21}, {19, 20}, {kClusterSlots - 1, kClusterSlots - 1}});
+  ASSERT_TRUE(s.ok()) << s.ToString();
+
+  ASSERT_TRUE(storage->WALHasNewData(seq_before + 1));
+  std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+  ASSERT_TRUE(storage->GetWALIter(seq_before + 1, &iter).IsOK());
+
+  int batch_count = 0;
+  DeleteRangeCollector collector;
+  while (iter->Valid()) {
+    auto batch = iter->GetBatch();
+    ASSERT_TRUE(batch.writeBatchPtr->Iterate(&collector).ok());
+    batch_count++;
+    iter->Next();
+  }
+  ASSERT_EQ(batch_count, 1);
+
+  const std::vector<SlotRange> expected_merged = {{5, 12}, {19, 21}, {kClusterSlots - 1, kClusterSlots - 1}};
+  ASSERT_EQ(collector.Ops().size(), expected_merged.size());
+  for (size_t i = 0; i < expected_merged.size(); i++) {
+    EXPECT_EQ(collector.Ops()[i].cf_id, static_cast<uint32_t>(ColumnFamilyID::Metadata));
+    EXPECT_EQ(collector.Ops()[i].begin, ComposeSlotKeyPrefix(kDefaultNamespace, expected_merged[i].start));
+    EXPECT_EQ(collector.Ops()[i].end, ComposeSlotKeyPrefix(kDefaultNamespace, expected_merged[i].end + 1));
+  }
+
+  for (int slot : slots_to_clear) {
+    EXPECT_TRUE(string_db.Get(ctx, MakeKeyForSlot(slot), &val).IsNotFound()) << "slot " << slot;
+  }
+  for (int slot : slots_to_keep) {
+    EXPECT_TRUE(string_db.Get(ctx, MakeKeyForSlot(slot), &val).ok()) << "slot " << slot;
+  }
+  EXPECT_TRUE(other_ns_db.Get(ctx, MakeKeyForSlot(5), &val).ok());
 }

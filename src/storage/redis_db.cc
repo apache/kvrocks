@@ -20,6 +20,7 @@
 
 #include "redis_db.h"
 
+#include <algorithm>
 #include <ctime>
 #include <string_view>
 #include <unordered_set>
@@ -561,13 +562,54 @@ std::string Database::AppendNamespacePrefix(const Slice &user_key) {
 
 rocksdb::Status Database::ClearKeysOfSlotRange(engine::Context &ctx, const rocksdb::Slice &ns,
                                                const SlotRange &slot_range) {
+  return ClearKeysOfSlotRanges(ctx, ns, {slot_range});
+}
+
+rocksdb::Status Database::ClearKeysOfSlotRanges(engine::Context &ctx, const rocksdb::Slice &ns,
+                                                const std::vector<SlotRange> &slot_ranges) {
   if (!storage_->IsSlotIdEncoded()) {
     return rocksdb::Status::Aborted("It is not in cluster mode");
   }
 
-  std::string prefix = ComposeSlotKeyPrefix(ns, slot_range.start);
-  std::string prefix_end = ComposeSlotKeyPrefix(ns, slot_range.end + 1);
-  return storage_->DeleteRange(ctx, prefix, prefix_end);
+  if (slot_ranges.empty()) {
+    return rocksdb::Status::OK();
+  }
+
+  for (const auto &slot_range : slot_ranges) {
+    if (!slot_range.IsValid()) {
+      return rocksdb::Status::InvalidArgument(errSlotRangeInvalid);
+    }
+  }
+
+  std::vector<SlotRange> merged_ranges = slot_ranges;
+  if (merged_ranges.size() > 1) {
+    std::sort(merged_ranges.begin(), merged_ranges.end(), [](const SlotRange &a, const SlotRange &b) {
+      return a.start < b.start || (a.start == b.start && a.end < b.end);
+    });
+    size_t write_idx = 0;
+    for (size_t i = 1; i < merged_ranges.size(); i++) {
+      if (merged_ranges[i].start <= merged_ranges[write_idx].end + 1) {
+        merged_ranges[write_idx].end = std::max(merged_ranges[write_idx].end, merged_ranges[i].end);
+      } else {
+        merged_ranges[++write_idx] = merged_ranges[i];
+      }
+    }
+    merged_ranges.resize(write_idx + 1);
+  }
+
+  auto batch = storage_->GetWriteBatchBase();
+  // Fetch the handle dynamically because SlotMigrator and SlotImport clear metadata_cf_handle_
+  // so DB reopens cannot leave a dangling handle.
+  auto *cf_handle = storage_->GetCFHandle(ColumnFamilyID::Metadata);
+  for (const auto &slot_range : merged_ranges) {
+    std::string prefix = ComposeSlotKeyPrefix(ns, slot_range.start);
+    std::string prefix_end = ComposeSlotKeyPrefix(ns, slot_range.end + 1);
+    if (auto s = batch->DeleteRange(cf_handle, prefix, prefix_end); !s.ok()) {
+      return s;
+    }
+  }
+
+  return storage_->Write(ctx, storage_->DefaultWriteOptions(), batch->GetWriteBatch());
 }
 
 rocksdb::Status Database::KeyExist(engine::Context &ctx, const std::string &key) {

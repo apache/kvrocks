@@ -28,9 +28,12 @@
 #include <vector>
 
 #include "cluster/cluster_defs.h"
+#include "cluster/slot_migrate.h"
 #include "commands/commander.h"
 #include "server/server.h"
+#include "storage/redis_metadata.h"
 #include "test_base.h"
+#include "types/redis_string.h"
 
 class ClusterTest : public TestBase {
  protected:
@@ -553,4 +556,226 @@ TEST_F(ClusterTest, GetReplicas) {
   auto unknown_node = cluster.GetReplicas("1234567890");
   ASSERT_FALSE(unknown_node.IsOK());
   ASSERT_EQ(unknown_node.Msg(), "Invalid cluster node id");
+}
+
+namespace {
+
+std::string MakeKeyForClusterSlot(int target_slot) {
+  for (int i = 0;; i++) {
+    std::string tag = "c" + std::to_string(i);
+    if (GetSlotIdFromKey(tag) == target_slot) {
+      return "{" + tag + "}key";
+    }
+  }
+}
+
+struct ClusterDeleteRangeOp {
+  uint32_t cf_id;
+  std::string begin;
+  std::string end;
+};
+
+class ClusterDeleteRangeCollector : public rocksdb::WriteBatch::Handler {
+ public:
+  rocksdb::Status DeleteRangeCF(uint32_t column_family_id, const rocksdb::Slice &begin_key,
+                                const rocksdb::Slice &end_key) override {
+    ops_.push_back({column_family_id, begin_key.ToString(), end_key.ToString()});
+    return rocksdb::Status::OK();
+  }
+
+  const std::vector<ClusterDeleteRangeOp> &Ops() const { return ops_; }
+
+ private:
+  std::vector<ClusterDeleteRangeOp> ops_;
+};
+
+}  // namespace
+
+TEST_F(ClusterTest, SetSlotRangesClearsMigratedSlotsAtomically) {
+  auto config = storage_->GetConfig();
+  config->workers = 0;
+  config->slot_id_encoded = true;
+
+  Server server(storage_.get(), config);
+  server.Stop();
+  server.Join();
+  server.slot_migrator = std::make_unique<SlotMigrator>(&server);
+
+  const std::string node1_id = "67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1";
+  const std::string node2_id = "17ed2db8d677e59ec4a4cefb06858cf2a1a89fa2";
+  const std::string nodes = node1_id + " 127.0.0.1 30002 master - 0-16383\n" + node2_id + " 127.0.0.1 30003 master -";
+
+  Cluster cluster(&server, {"127.0.0.1"}, 30002);
+  ASSERT_TRUE(cluster.SetClusterNodes(nodes, 1, false).IsOK());
+
+  redis::String string_db(storage_.get(), kDefaultNamespace);
+  const std::vector<int> all_slots = {10, 11, 12, 13, 15, 16, 20};
+  for (int slot : all_slots) {
+    ASSERT_TRUE(string_db.Set(*ctx_, MakeKeyForClusterSlot(slot), "val").ok());
+  }
+
+  ASSERT_TRUE(cluster.SetSlotRangeMigrated({10, 12}, "127.0.0.1:30003").IsOK());
+  ASSERT_TRUE(cluster.SetSlotRangeMigrated({15, 16}, "127.0.0.1:30003").IsOK());
+
+  // Reassigning migrated slots to myself_ must not clear data or migrated records.
+  auto seq_before_self = storage_->LatestSeqNumber();
+  Status s = cluster.SetSlotRanges({{10, 12}}, node1_id, 2);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  EXPECT_EQ(cluster.GetVersion(), 2);
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_before_self);
+
+  std::string val;
+  for (int slot : all_slots) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+
+  // Force the second DeleteRange in the WriteBatch to fail; neither storage nor topology may change.
+  config->rocks_db.write_options.write_batch_max_bytes = 50;
+  auto seq_before_fail = storage_->LatestSeqNumber();
+  s = cluster.SetSlotRanges({{10, 16}}, node2_id, 3);
+  ASSERT_FALSE(s.IsOK());
+  EXPECT_EQ(cluster.GetVersion(), 2);
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_before_fail);
+
+  std::vector<SlotInfo> slot_infos;
+  ASSERT_TRUE(cluster.GetSlotsInfo(&slot_infos).IsOK());
+  ASSERT_EQ(slot_infos.size(), 1u);
+  EXPECT_EQ(slot_infos[0].start, 0);
+  EXPECT_EQ(slot_infos[0].end, kClusterSlots - 1);
+  EXPECT_EQ(slot_infos[0].nodes[0].id, node1_id);
+
+  for (int slot : all_slots) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+
+  // Restore limit and retry with unsorted overlapping ranges; all migrated slots clear in one WriteBatch.
+  config->rocks_db.write_options.write_batch_max_bytes = 0;
+  auto seq_before = storage_->LatestSeqNumber();
+  s = cluster.SetSlotRanges({{15, 16}, {10, 14}, {11, 12}}, node2_id, 3);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  EXPECT_EQ(cluster.GetVersion(), 3);
+
+  ASSERT_TRUE(cluster.GetSlotsInfo(&slot_infos).IsOK());
+  ASSERT_EQ(slot_infos.size(), 3u);
+  EXPECT_EQ(slot_infos[1].start, 10);
+  EXPECT_EQ(slot_infos[1].end, 16);
+  EXPECT_EQ(slot_infos[1].nodes[0].id, node2_id);
+
+  ASSERT_TRUE(storage_->WALHasNewData(seq_before + 1));
+  std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+  ASSERT_TRUE(storage_->GetWALIter(seq_before + 1, &iter).IsOK());
+
+  int batch_count = 0;
+  ClusterDeleteRangeCollector collector;
+  while (iter->Valid()) {
+    auto batch = iter->GetBatch();
+    ASSERT_TRUE(batch.writeBatchPtr->Iterate(&collector).ok());
+    batch_count++;
+    iter->Next();
+  }
+  ASSERT_EQ(batch_count, 1);
+
+  const std::vector<SlotRange> expected_ranges = {{10, 12}, {15, 16}};
+  ASSERT_EQ(collector.Ops().size(), expected_ranges.size());
+  for (size_t i = 0; i < expected_ranges.size(); i++) {
+    EXPECT_EQ(collector.Ops()[i].cf_id, static_cast<uint32_t>(ColumnFamilyID::Metadata));
+    EXPECT_EQ(collector.Ops()[i].begin, ComposeSlotKeyPrefix(kDefaultNamespace, expected_ranges[i].start));
+    EXPECT_EQ(collector.Ops()[i].end, ComposeSlotKeyPrefix(kDefaultNamespace, expected_ranges[i].end + 1));
+  }
+
+  for (int slot : {10, 11, 12, 15, 16}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).IsNotFound()) << "slot " << slot;
+  }
+  for (int slot : {13, 20}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+}
+
+TEST_F(ClusterTest, SetClusterNodesClearsMigratedSlotsAtomically) {
+  auto config = storage_->GetConfig();
+  config->workers = 0;
+  config->slot_id_encoded = true;
+
+  Server server(storage_.get(), config);
+  server.Stop();
+  server.Join();
+  server.slot_migrator = std::make_unique<SlotMigrator>(&server);
+
+  const std::string node1_id = "67ed2db8d677e59ec4a4cefb06858cf2a1a89fa1";
+  const std::string node2_id = "17ed2db8d677e59ec4a4cefb06858cf2a1a89fa2";
+  const std::string init_nodes =
+      node1_id + " 127.0.0.1 30002 master - 0-16383\n" + node2_id + " 127.0.0.1 30003 master -";
+
+  Cluster cluster(&server, {"127.0.0.1"}, 30002);
+  ASSERT_TRUE(cluster.SetClusterNodes(init_nodes, 1, false).IsOK());
+
+  redis::String string_db(storage_.get(), kDefaultNamespace);
+  for (int slot : {10, 11, 12, 14, 15, 18}) {
+    ASSERT_TRUE(string_db.Set(*ctx_, MakeKeyForClusterSlot(slot), "val").ok());
+  }
+
+  ASSERT_TRUE(cluster.SetSlotRangeMigrated({10, 11}, "127.0.0.1:30003").IsOK());
+  ASSERT_TRUE(cluster.SetSlotRangeMigrated({14, 15}, "127.0.0.1:30003").IsOK());
+  ASSERT_TRUE(cluster.SetSlotRangeMigrated({18, 18}, "127.0.0.1:30003").IsOK());
+
+  // Reassign slots 10-15 to node2 while keeping slot 18 on node1.
+  const std::string updated_nodes =
+      node1_id + " 127.0.0.1 30002 master - 0-9 16-16383\n" + node2_id + " 127.0.0.1 30003 master - 10-15";
+
+  // Force the combined batch to fail; reassigned migrated entries must be kept for retry
+  // while slot 18 (still owned by node1) is cleared from migrated_slots_.
+  config->rocks_db.write_options.write_batch_max_bytes = 50;
+  auto seq_before_fail = storage_->LatestSeqNumber();
+  Status s = cluster.SetClusterNodes(updated_nodes, 2, false);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  EXPECT_EQ(cluster.GetVersion(), 2);
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_before_fail);
+
+  std::string val;
+  for (int slot : {10, 11, 12, 14, 15, 18}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+
+  const auto *get_attr = redis::CommandTable::Get()->at("get");
+  EXPECT_TRUE(cluster.CanExecByMySelf(get_attr, {"get", MakeKeyForClusterSlot(18)}, nullptr).IsOK());
+
+  // Restore limit and retry with a higher version; preserved migrated slots clear in one WriteBatch.
+  config->rocks_db.write_options.write_batch_max_bytes = 0;
+  auto seq_before = storage_->LatestSeqNumber();
+  s = cluster.SetClusterNodes(updated_nodes, 3, false);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+
+  ASSERT_TRUE(storage_->WALHasNewData(seq_before + 1));
+  std::unique_ptr<rocksdb::TransactionLogIterator> iter;
+  ASSERT_TRUE(storage_->GetWALIter(seq_before + 1, &iter).IsOK());
+
+  int batch_count = 0;
+  ClusterDeleteRangeCollector collector;
+  while (iter->Valid()) {
+    auto batch = iter->GetBatch();
+    ASSERT_TRUE(batch.writeBatchPtr->Iterate(&collector).ok());
+    batch_count++;
+    iter->Next();
+  }
+  ASSERT_EQ(batch_count, 1);
+
+  const std::vector<SlotRange> expected_ranges = {{10, 11}, {14, 15}};
+  ASSERT_EQ(collector.Ops().size(), expected_ranges.size());
+  for (size_t i = 0; i < expected_ranges.size(); i++) {
+    EXPECT_EQ(collector.Ops()[i].cf_id, static_cast<uint32_t>(ColumnFamilyID::Metadata));
+    EXPECT_EQ(collector.Ops()[i].begin, ComposeSlotKeyPrefix(kDefaultNamespace, expected_ranges[i].start));
+    EXPECT_EQ(collector.Ops()[i].end, ComposeSlotKeyPrefix(kDefaultNamespace, expected_ranges[i].end + 1));
+  }
+
+  for (int slot : {10, 11, 14, 15}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).IsNotFound()) << "slot " << slot;
+  }
+  for (int slot : {12, 18}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+
+  // Subsequent update does not write another clear batch once migrated_slots_ is cleared.
+  auto seq_after_retry = storage_->LatestSeqNumber();
+  ASSERT_TRUE(cluster.SetClusterNodes(updated_nodes, 4, false).IsOK());
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_after_retry);
 }

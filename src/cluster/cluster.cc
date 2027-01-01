@@ -105,6 +105,28 @@ Status Cluster::SetSlotRanges(const std::vector<SlotRange> &slot_ranges, const s
     return {Status::NotOK, errNoMasterNode};
   }
 
+  // Clear all migrated slots being reassigned away from this node in a single WriteBatch
+  // before mutating the topology, so a storage failure leaves both storage and topology intact.
+  std::vector<SlotRange> migrated_slot_ranges;
+  if (myself_ != nullptr && myself_ != to_assign_node && !migrated_slots_.empty()) {
+    for (auto [s_start, s_end] : slot_ranges) {
+      for (auto it = migrated_slots_.lower_bound(s_start); it != migrated_slots_.end() && it->first <= s_end; ++it) {
+        if (slots_nodes_[it->first] == myself_) {
+          migrated_slot_ranges.emplace_back(it->first, it->first);
+        }
+      }
+    }
+  }
+
+  if (!migrated_slot_ranges.empty()) {
+    engine::Context ctx(srv_->storage);
+    auto s = srv_->slot_migrator->ClearKeysOfSlotRanges(ctx, kDefaultNamespace, migrated_slot_ranges);
+    if (!s.ok()) {
+      ERROR("failed to clear data of migrated slots: {}", s.ToString());
+      return {Status::NotOK, fmt::format("failed to clear data of migrated slots: {}", s.ToString())};
+    }
+  }
+
   // Update version
   version_ = new_version;
 
@@ -112,9 +134,6 @@ Status Cluster::SetSlotRanges(const std::vector<SlotRange> &slot_ranges, const s
   //  1. Remove the slot from old node if existing
   //  2. Add the slot into to-assign node
   //  3. Update the map of slots to nodes.
-  // remember: The atomicity of the process is based on
-  // the transactionality of ClearKeysOfSlotRange().
-  engine::Context ctx(srv_->storage);
   for (auto [s_start, s_end] : slot_ranges) {
     for (int slot = s_start; slot <= s_end; slot++) {
       std::shared_ptr<ClusterNode> old_node = slots_nodes_[slot];
@@ -124,20 +143,10 @@ Status Cluster::SetSlotRanges(const std::vector<SlotRange> &slot_ranges, const s
       to_assign_node->slots[slot] = true;
       slots_nodes_[slot] = to_assign_node;
 
-      // Clear data of migrated slot or record of imported slot
+      // Clear record of migrated or imported slot
       if (old_node == myself_ && old_node != to_assign_node) {
-        // If slot is migrated from this node
-        if (migrated_slots_.count(slot) > 0) {
-          auto s = srv_->slot_migrator->ClearKeysOfSlotRange(ctx, kDefaultNamespace, SlotRange::GetPoint(slot));
-          if (!s.ok()) {
-            ERROR("failed to clear data of migrated slot: {}", s.ToString());
-          }
-          migrated_slots_.erase(slot);
-        }
-        // If slot is imported into this node
-        if (imported_slots_.count(slot) > 0) {
-          imported_slots_.erase(slot);
-        }
+        migrated_slots_.erase(slot);
+        imported_slots_.erase(slot);
       }
     }
   }
@@ -207,19 +216,29 @@ Status Cluster::SetClusterNodes(const std::string &nodes_str, int64_t version, b
   }
 
   // Clear data of migrated slots
+  bool clear_ok = true;
   if (!migrated_slots_.empty()) {
-    engine::Context ctx(srv_->storage);
+    std::vector<SlotRange> migrated_slot_ranges;
     for (const auto &[slot, _] : migrated_slots_) {
       if (slots_nodes_[slot] != myself_) {
-        auto s = srv_->slot_migrator->ClearKeysOfSlotRange(ctx, kDefaultNamespace, SlotRange::GetPoint(slot));
-        if (!s.ok()) {
-          ERROR("failed to clear data of migrated slots: {}", s.ToString());
-        }
+        migrated_slot_ranges.emplace_back(slot, slot);
+      }
+    }
+    if (!migrated_slot_ranges.empty()) {
+      engine::Context ctx(srv_->storage);
+      auto s = srv_->slot_migrator->ClearKeysOfSlotRanges(ctx, kDefaultNamespace, migrated_slot_ranges);
+      if (!s.ok()) {
+        clear_ok = false;
+        ERROR("failed to clear data of migrated slots: {}", s.ToString());
       }
     }
   }
-  // Clear migrated and imported slot info
-  migrated_slots_.clear();
+  // Clear migrated and imported slot info; keep reassigned migrated entries on batch failure so later updates retry.
+  if (clear_ok) {
+    migrated_slots_.clear();
+  } else {
+    std::erase_if(migrated_slots_, [this](const auto &entry) { return slots_nodes_[entry.first] == myself_; });
+  }
   imported_slots_.clear();
 
   return Status::OK();

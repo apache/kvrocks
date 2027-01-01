@@ -1819,14 +1819,14 @@ rocksdb::Status Stream::GetPendingEntries(engine::Context &ctx, StreamPendingOpt
   StreamMetadata metadata(false);
   rocksdb::Status s = GetMetadata(ctx, ns_key, &metadata);
   if (!s.ok()) {
-    return s.IsNotFound() ? rocksdb::Status::OK() : s;
+    return s;
   }
 
   std::string group_key = internalKeyFromGroupName(ns_key, metadata, group_name);
   std::string get_group_value;
   s = storage_->Get(ctx, ctx.GetReadOptions(), stream_cf_handle_, group_key, &get_group_value);
   if (!s.ok()) {
-    return s.IsNotFound() ? rocksdb::Status::OK() : s;
+    return s;
   }
 
   StreamEntryID scan_start_id = options.start_id;

@@ -2522,6 +2522,26 @@ func TestStreamOffset(t *testing.T) {
 		}, r1)
 	})
 
+	t.Run("XPENDING on a missing key or group returns NOGROUP", func(t *testing.T) {
+		streamName := "xpending-nogroup"
+		require.NoError(t, rdb.Del(ctx, streamName).Err())
+
+		// no such key
+		require.ErrorContains(t, rdb.XPending(ctx, streamName, "group").Err(),
+			"NOGROUP No such key 'xpending-nogroup' or consumer group 'group'")
+		require.ErrorContains(t, rdb.XPendingExt(ctx, &redis.XPendingExtArgs{
+			Stream: streamName, Group: "group", Start: "-", End: "+", Count: 10,
+		}).Err(), "NOGROUP")
+
+		// no such group
+		require.NoError(t, rdb.XAdd(ctx, &redis.XAddArgs{Stream: streamName, ID: "1-0", Values: []string{"k", "v"}}).Err())
+		require.ErrorContains(t, rdb.XPending(ctx, streamName, "group").Err(),
+			"NOGROUP No such key 'xpending-nogroup' or consumer group 'group'")
+		require.ErrorContains(t, rdb.XPendingExt(ctx, &redis.XPendingExtArgs{
+			Stream: streamName, Group: "group", Start: "-", End: "+", Count: 10,
+		}).Err(), "NOGROUP")
+	})
+
 	t.Run("XPENDING on a consumer group with no pending messages", func(t *testing.T) {
 		streamName := "stream"
 		groupName := "group"

@@ -18,9 +18,11 @@
  *
  */
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 
 #include "commander.h"
 #include "commands/command_parser.h"
@@ -695,6 +697,127 @@ class CommandIncrByFloat : public Commander {
   double increment_ = 0;
 };
 
+class CommandIncrEX : public Commander {
+ public:
+  Status Parse(const std::vector<std::string> &args) override {
+    CommandParser parser(args, 2);
+    std::optional<std::string> increment, lower_bound, upper_bound;
+    std::string_view ttl_flag;
+    uint64_t expire = 0;
+    bool by_float = false, saturate = false, enx = false;
+
+    // Like Redis, repeating an option is a syntax error.
+    while (parser.Good()) {
+      if (ttl_flag.empty()) {
+        if (auto v = GET_OR_RET(ParseExpireFlags(parser, ttl_flag))) {
+          expire = *v;
+          continue;
+        }
+        if (parser.EatEqICaseFlag("PERSIST", ttl_flag)) continue;
+      }
+
+      if (parser.EatEqICase("BYINT")) {
+        GET_OR_RET(takeOnce(parser, &increment));
+      } else if (parser.EatEqICase("BYFLOAT")) {
+        GET_OR_RET(takeOnce(parser, &increment));
+        by_float = true;
+      } else if (parser.EatEqICase("LBOUND")) {
+        GET_OR_RET(takeOnce(parser, &lower_bound));
+      } else if (parser.EatEqICase("UBOUND")) {
+        GET_OR_RET(takeOnce(parser, &upper_bound));
+      } else if (!saturate && parser.EatEqICase("SATURATE")) {
+        saturate = true;
+      } else if (!enx && parser.EatEqICase("ENX")) {
+        enx = true;
+      } else {
+        return parser.InvalidSyntax();
+      }
+    }
+
+    bool persist = ttl_flag == "PERSIST";
+    if (enx && persist) return parser.InvalidSyntax();
+    if (enx && ttl_flag.empty()) return {Status::RedisParseErr, "ENX flag requires an expiration"};
+
+    // The bounds can only be parsed here because BYFLOAT may come after them.
+    if (by_float) {
+      incr_args_ = GET_OR_RET(parseNumbers<double>(increment, lower_bound, upper_bound));
+    } else {
+      incr_args_ = GET_OR_RET(parseNumbers<int64_t>(increment, lower_bound, upper_bound));
+    }
+    std::visit(
+        [&](auto &incr_args) {
+          incr_args.saturate = saturate;
+          incr_args.expire = expire;
+          incr_args.persist = persist;
+          incr_args.enx = enx;
+        },
+        incr_args_);
+    return Status::OK();
+  }
+
+  Status Execute(engine::Context &ctx, Server *srv, Connection *conn, std::string *output) override {
+    redis::String string_db(srv->storage, conn->GetNamespace());
+
+    return std::visit(
+        [&](const auto &incr_args) -> Status {
+          StringIncrEXResult<std::decay_t<decltype(incr_args.increment)>> result;
+          auto s = string_db.IncrEX(ctx, args_[1], incr_args, &result);
+          if (!s.ok()) return {Status::RedisExecErr, s.ToString()};
+
+          *output = redis::Array({formatNumber(conn, result.value), formatNumber(conn, result.increment)});
+          return Status::OK();
+        },
+        incr_args_);
+  }
+
+ private:
+  std::variant<StringIncrEXArgs<int64_t>, StringIncrEXArgs<double>> incr_args_;
+
+  static Status takeOnce(CommandParserFromConst<std::vector<std::string>> &parser, std::optional<std::string> *value) {
+    if (value->has_value() || !parser.Good()) return parser.InvalidSyntax();
+    *value = GET_OR_RET(parser.TakeStr());
+    return Status::OK();
+  }
+
+  static Status parseNumber(const std::string &name, const std::string &str, int64_t *number) {
+    auto parsed = ParseInt<int64_t>(str, 10);
+    if (!parsed) return {Status::RedisParseErr, name + " is not an integer or out of range"};
+    *number = *parsed;
+    return Status::OK();
+  }
+
+  static Status parseNumber(const std::string &name, const std::string &str, double *number) {
+    auto parsed = ParseFloat(str);
+    if (!parsed || std::isnan(*parsed)) return {Status::RedisParseErr, name + " is not a valid float"};
+    *number = *parsed;
+    return Status::OK();
+  }
+
+  template <typename T>
+  static StatusOr<StringIncrEXArgs<T>> parseNumbers(const std::optional<std::string> &increment,
+                                                    const std::optional<std::string> &lower_bound,
+                                                    const std::optional<std::string> &upper_bound) {
+    StringIncrEXArgs<T> incr_args;
+    if (increment) GET_OR_RET(parseNumber("Increment", *increment, &incr_args.increment));
+    if constexpr (std::is_floating_point_v<T>) {
+      if (std::isinf(incr_args.increment)) {
+        return {Status::RedisParseErr, "BYFLOAT increment cannot be Infinity"};
+      }
+    }
+    if (lower_bound) GET_OR_RET(parseNumber("LBOUND", *lower_bound, &incr_args.lower_bound));
+    if (upper_bound) GET_OR_RET(parseNumber("UBOUND", *upper_bound, &incr_args.upper_bound));
+    if (incr_args.lower_bound > incr_args.upper_bound) {
+      return {Status::RedisParseErr, "LBOUND can't be greater than UBOUND"};
+    }
+    return incr_args;
+  }
+
+  static std::string formatNumber([[maybe_unused]] const Connection *conn, int64_t number) {
+    return redis::Integer(number);
+  }
+  static std::string formatNumber(const Connection *conn, double number) { return conn->Double(number); }
+};
+
 class CommandDecrBy : public Commander {
  public:
   Status Parse(const std::vector<std::string> &args) override {
@@ -896,7 +1019,8 @@ REDIS_REGISTER_COMMANDS(
     MakeCmdAttr<CommandMSetNX>("msetnx", -3, "write", 1, -1, 2),
     MakeCmdAttr<CommandMSet>("mset", -3, "write", 1, -1, 2), MakeCmdAttr<CommandIncrBy>("incrby", 3, "write", 1, 1, 1),
     MakeCmdAttr<CommandIncrByFloat>("incrbyfloat", 3, "write", 1, 1, 1),
-    MakeCmdAttr<CommandIncr>("incr", 2, "write", 1, 1, 1), MakeCmdAttr<CommandDecrBy>("decrby", 3, "write", 1, 1, 1),
-    MakeCmdAttr<CommandDecr>("decr", 2, "write", 1, 1, 1), MakeCmdAttr<CommandCAS>("cas", -4, "write", 1, 1, 1),
-    MakeCmdAttr<CommandCAD>("cad", 3, "write", 1, 1, 1), MakeCmdAttr<CommandLCS>("lcs", -3, "read-only", 1, 2, 1), )
+    MakeCmdAttr<CommandIncrEX>("increx", -2, "write", 1, 1, 1), MakeCmdAttr<CommandIncr>("incr", 2, "write", 1, 1, 1),
+    MakeCmdAttr<CommandDecrBy>("decrby", 3, "write", 1, 1, 1), MakeCmdAttr<CommandDecr>("decr", 2, "write", 1, 1, 1),
+    MakeCmdAttr<CommandCAS>("cas", -4, "write", 1, 1, 1), MakeCmdAttr<CommandCAD>("cad", 3, "write", 1, 1, 1),
+    MakeCmdAttr<CommandLCS>("lcs", -3, "read-only", 1, 2, 1), )
 }  // namespace redis

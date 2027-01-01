@@ -488,6 +488,95 @@ rocksdb::Status String::IncrByFloat(engine::Context &ctx, const std::string &use
   return updateRawValue(ctx, ns_key, raw_value);
 }
 
+namespace {
+
+rocksdb::Status ParseNumber(const std::string &value, int64_t *number) {
+  auto parsed = ParseInt<int64_t>(value, 10);
+  if (!parsed) return rocksdb::Status::InvalidArgument("value is not an integer or out of range");
+  *number = *parsed;
+  return rocksdb::Status::OK();
+}
+
+rocksdb::Status ParseNumber(const std::string &value, double *number) {
+  auto parsed = ParseFloat(value);
+  if (!parsed || std::isnan(*parsed)) return rocksdb::Status::InvalidArgument("value is not a valid float");
+  if (std::isinf(*parsed)) return rocksdb::Status::InvalidArgument("value cannot be Infinity");
+  *number = *parsed;
+  return rocksdb::Status::OK();
+}
+
+// Both helpers return true if the result is out of the range of the type.
+bool AddOverflow(int64_t a, int64_t b, int64_t *result) { return __builtin_add_overflow(a, b, result); }
+bool AddOverflow(double a, double b, double *result) {
+  *result = a + b;
+  return std::isinf(*result);
+}
+
+bool SubOverflow(int64_t a, int64_t b, int64_t *result) { return __builtin_sub_overflow(a, b, result); }
+bool SubOverflow(double a, double b, double *result) {
+  *result = a - b;
+  return std::isinf(*result);
+}
+
+std::string NumberToString(int64_t number) { return std::to_string(number); }
+std::string NumberToString(double number) { return util::Float2String(number); }
+
+}  // namespace
+
+template <typename T>
+rocksdb::Status String::IncrEX(engine::Context &ctx, const std::string &user_key, const StringIncrEXArgs<T> &args,
+                               StringIncrEXResult<T> *result) {
+  std::string ns_key = AppendNamespacePrefix(user_key);
+
+  std::string value;
+  uint64_t expire = 0;
+  auto s = getValueAndExpire(ctx, ns_key, &value, &expire);
+  if (!s.ok() && !s.IsNotFound()) return s;
+
+  T old_number = 0;
+  if (s.ok()) {
+    s = ParseNumber(value, &old_number);
+    if (!s.ok()) return s;
+  }
+
+  T new_number = 0;
+  T applied = args.increment;
+  bool overflow = AddOverflow(old_number, args.increment, &new_number);
+  if (overflow || new_number > args.upper_bound || new_number < args.lower_bound) {
+    if (!args.saturate) {
+      *result = {old_number, 0};
+      return rocksdb::Status::OK();
+    }
+
+    // new_number is meaningless after an overflow, so use the direction of the increment instead.
+    bool above = overflow ? args.increment > 0 : new_number > args.upper_bound;
+    new_number = above ? args.upper_bound : args.lower_bound;
+    if (SubOverflow(new_number, old_number, &applied)) {
+      return rocksdb::Status::InvalidArgument("applied increment would overflow");
+    }
+  }
+
+  if (args.persist) {
+    expire = 0;
+  } else if (args.expire > 0 && (!args.enx || expire == 0)) {
+    expire = args.expire;
+  }
+
+  Metadata metadata(kRedisString, false);
+  metadata.expire = expire;
+  std::string raw_value;
+  metadata.Encode(&raw_value);
+  raw_value.append(NumberToString(new_number));
+
+  *result = {new_number, applied};
+  return updateRawValue(ctx, ns_key, raw_value);
+}
+
+template rocksdb::Status String::IncrEX<int64_t>(engine::Context &, const std::string &,
+                                                 const StringIncrEXArgs<int64_t> &, StringIncrEXResult<int64_t> *);
+template rocksdb::Status String::IncrEX<double>(engine::Context &, const std::string &,
+                                                const StringIncrEXArgs<double> &, StringIncrEXResult<double> *);
+
 rocksdb::Status String::MSet(engine::Context &ctx, const std::vector<StringPair> &pairs, StringMSetArgs args,
                              bool *flag = nullptr) {
   if (flag) *flag = false;

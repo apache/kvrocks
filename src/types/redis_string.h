@@ -21,6 +21,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <variant>
@@ -59,6 +60,28 @@ struct StringMSetArgs {
   uint64_t expire;
   StringSetType type;
   bool keep_ttl;
+};
+
+// T is int64_t for BYINT and double for BYFLOAT.
+template <typename T>
+struct StringIncrEXArgs {
+  T increment = 1;
+  T lower_bound = std::numeric_limits<T>::lowest();
+  T upper_bound = std::numeric_limits<T>::max();
+  // Clamp an out-of-bounds result to the nearest bound instead of rejecting the operation.
+  bool saturate = false;
+  // Expire time in milliseconds, 0 means the option isn't given.
+  uint64_t expire = 0;
+  bool persist = false;
+  // Only set the expiration if the key has no TTL.
+  bool enx = false;
+};
+
+template <typename T>
+struct StringIncrEXResult {
+  T value = 0;
+  // The increment actually applied, 0 if the operation was rejected.
+  T increment = 0;
 };
 
 enum class StringLCSType { NONE, LEN, IDX };
@@ -116,6 +139,9 @@ class String : public Database {
                            uint64_t *new_size);
   rocksdb::Status IncrBy(engine::Context &ctx, const std::string &user_key, int64_t increment, int64_t *new_value);
   rocksdb::Status IncrByFloat(engine::Context &ctx, const std::string &user_key, double increment, double *new_value);
+  template <typename T>
+  rocksdb::Status IncrEX(engine::Context &ctx, const std::string &user_key, const StringIncrEXArgs<T> &args,
+                         StringIncrEXResult<T> *result);
   std::vector<rocksdb::Status> MGet(engine::Context &ctx, const std::vector<Slice> &keys,
                                     std::vector<std::string> *values);
   rocksdb::Status MSet(engine::Context &ctx, const std::vector<StringPair> &pairs, StringMSetArgs args, bool *flag);

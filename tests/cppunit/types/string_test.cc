@@ -162,6 +162,99 @@ TEST_F(RedisStringTest, IncrBy) {
   s = string_->Del(*ctx_, key_);
 }
 
+TEST_F(RedisStringTest, IncrEXBounds) {
+  StringIncrEXResult<int64_t> result;
+  auto incr = [&](const StringIncrEXArgs<int64_t> &args, int64_t value, int64_t applied) {
+    auto s = string_->IncrEX(*ctx_, key_, args, &result);
+    ASSERT_TRUE(s.ok()) << s.ToString();
+    EXPECT_EQ(value, result.value);
+    EXPECT_EQ(applied, result.increment);
+  };
+
+  // A rejected operation must not create the key
+  incr({.increment = 11, .upper_bound = 10}, 0, 0);
+  std::string value;
+  EXPECT_TRUE(string_->Get(*ctx_, key_, &value).IsNotFound());
+
+  incr({}, 1, 1);
+  incr({.increment = 9, .upper_bound = 10}, 10, 9);
+  incr({.upper_bound = 10}, 10, 0);
+  incr({.increment = -11, .lower_bound = 0}, 10, 0);
+  incr({.increment = -11, .lower_bound = 0, .saturate = true}, 0, -10);
+  incr({.increment = 15, .upper_bound = 10, .saturate = true}, 10, 10);
+
+  // The current value is already out of bounds
+  incr({.increment = -1, .upper_bound = 5}, 10, 0);
+  incr({.increment = 1, .upper_bound = 5, .saturate = true}, 5, -5);
+
+  EXPECT_TRUE(string_->Del(*ctx_, key_).ok());
+}
+
+TEST_F(RedisStringTest, IncrEXOverflow) {
+  StringIncrEXResult<int64_t> result;
+  string_->Set(*ctx_, key_, std::to_string(INT64_MAX - 7));
+  EXPECT_TRUE(string_->IncrEX(*ctx_, key_, {.increment = INT64_MAX}, &result).ok());
+  EXPECT_EQ(INT64_MAX - 7, result.value);
+  EXPECT_EQ(0, result.increment);
+  EXPECT_TRUE(string_->IncrEX(*ctx_, key_, {.increment = INT64_MAX, .saturate = true}, &result).ok());
+  EXPECT_EQ(INT64_MAX, result.value);
+  EXPECT_EQ(7, result.increment);
+  // The distance from INT64_MAX to INT64_MIN doesn't fit in int64_t
+  auto s = string_->IncrEX(*ctx_, key_, {.increment = -1, .upper_bound = INT64_MIN, .saturate = true}, &result);
+  EXPECT_TRUE(s.IsInvalidArgument());
+
+  string_->Set(*ctx_, key_, std::to_string(INT64_MIN + 8));
+  EXPECT_TRUE(string_->IncrEX(*ctx_, key_, {.increment = INT64_MIN, .saturate = true}, &result).ok());
+  EXPECT_EQ(INT64_MIN, result.value);
+  EXPECT_EQ(-8, result.increment);
+
+  constexpr double max = std::numeric_limits<double>::max();
+  StringIncrEXResult<double> float_result;
+  EXPECT_TRUE(string_->Del(*ctx_, key_).ok());
+  EXPECT_TRUE(string_->IncrEX(*ctx_, key_, StringIncrEXArgs<double>{.increment = max}, &float_result).ok());
+  EXPECT_TRUE(string_->IncrEX(*ctx_, key_, StringIncrEXArgs<double>{.increment = max}, &float_result).ok());
+  EXPECT_EQ(max, float_result.value);
+  EXPECT_EQ(0, float_result.increment);
+
+  EXPECT_TRUE(string_->Del(*ctx_, key_).ok());
+}
+
+TEST_F(RedisStringTest, IncrEXExpire) {
+  StringIncrEXResult<int64_t> result;
+  auto incr = [&](const StringIncrEXArgs<int64_t> &args) {
+    auto s = string_->IncrEX(*ctx_, key_, args, &result);
+    ASSERT_TRUE(s.ok()) << s.ToString();
+  };
+  auto expect_ttl = [&](int64_t min, int64_t max) {
+    int64_t ttl = 0;
+    ASSERT_TRUE(string_->TTL(*ctx_, key_, &ttl).ok());
+    EXPECT_GE(ttl, min);
+    EXPECT_LE(ttl, max);
+  };
+  uint64_t now = util::GetTimeStampMS();
+
+  incr({});
+  expect_ttl(-1, -1);
+  incr({.expire = now + 100000, .enx = true});
+  expect_ttl(50000, 100000);
+  // The existing TTL is kept with no expiration option, with ENX, and when the operation is rejected
+  incr({});
+  expect_ttl(50000, 100000);
+  incr({.expire = now + 900000, .enx = true});
+  expect_ttl(50000, 100000);
+  incr({.upper_bound = 4, .expire = now + 900000});
+  EXPECT_EQ(0, result.increment);
+  expect_ttl(50000, 100000);
+  incr({.upper_bound = 4, .saturate = true, .expire = now + 900000});
+  EXPECT_EQ(4, result.value);
+  expect_ttl(800000, 900000);
+  incr({.persist = true});
+  EXPECT_EQ(5, result.value);
+  expect_ttl(-1, -1);
+
+  EXPECT_TRUE(string_->Del(*ctx_, key_).ok());
+}
+
 TEST_F(RedisStringTest, GetEmptyValue) {
   const std::string key = "empty_value_key";
   auto s = string_->Set(*ctx_, key, "");

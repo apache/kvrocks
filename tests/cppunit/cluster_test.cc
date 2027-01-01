@@ -722,8 +722,28 @@ TEST_F(ClusterTest, SetClusterNodesClearsMigratedSlotsAtomically) {
   const std::string updated_nodes =
       node1_id + " 127.0.0.1 30002 master - 0-9 16-16383\n" + node2_id + " 127.0.0.1 30003 master - 10-15";
 
+  // Force the combined batch to fail; reassigned migrated entries must be kept for retry
+  // while slot 18 (still owned by node1) is cleared from migrated_slots_.
+  config->rocks_db.write_options.write_batch_max_bytes = 50;
+  auto seq_before_fail = storage_->LatestSeqNumber();
+  Status s = cluster.SetClusterNodes(updated_nodes, 2, false);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
+  EXPECT_EQ(cluster.GetVersion(), 2);
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_before_fail);
+
+  std::string val;
+  for (int slot : {10, 11, 12, 14, 15, 18}) {
+    EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
+  }
+
+  const auto *get_attr = redis::CommandTable::Get()->at("get");
+  EXPECT_TRUE(cluster.CanExecByMySelf(get_attr, {"get", MakeKeyForClusterSlot(18)}, nullptr).IsOK());
+
+  // Restore limit and retry with a higher version; preserved migrated slots clear in one WriteBatch.
+  config->rocks_db.write_options.write_batch_max_bytes = 0;
   auto seq_before = storage_->LatestSeqNumber();
-  ASSERT_TRUE(cluster.SetClusterNodes(updated_nodes, 2, false).IsOK());
+  s = cluster.SetClusterNodes(updated_nodes, 3, false);
+  ASSERT_TRUE(s.IsOK()) << s.Msg();
 
   ASSERT_TRUE(storage_->WALHasNewData(seq_before + 1));
   std::unique_ptr<rocksdb::TransactionLogIterator> iter;
@@ -747,11 +767,15 @@ TEST_F(ClusterTest, SetClusterNodesClearsMigratedSlotsAtomically) {
     EXPECT_EQ(collector.Ops()[i].end, ComposeSlotKeyPrefix(kDefaultNamespace, expected_ranges[i].end + 1));
   }
 
-  std::string val;
   for (int slot : {10, 11, 14, 15}) {
     EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).IsNotFound()) << "slot " << slot;
   }
   for (int slot : {12, 18}) {
     EXPECT_TRUE(string_db.Get(*ctx_, MakeKeyForClusterSlot(slot), &val).ok()) << "slot " << slot;
   }
+
+  // Subsequent update does not write another clear batch once migrated_slots_ is cleared.
+  auto seq_after_retry = storage_->LatestSeqNumber();
+  ASSERT_TRUE(cluster.SetClusterNodes(updated_nodes, 4, false).IsOK());
+  EXPECT_EQ(storage_->LatestSeqNumber(), seq_after_retry);
 }

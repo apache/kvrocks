@@ -216,6 +216,7 @@ Status Cluster::SetClusterNodes(const std::string &nodes_str, int64_t version, b
   }
 
   // Clear data of migrated slots
+  bool clear_ok = true;
   if (!migrated_slots_.empty()) {
     std::vector<SlotRange> migrated_slot_ranges;
     for (const auto &[slot, _] : migrated_slots_) {
@@ -227,12 +228,17 @@ Status Cluster::SetClusterNodes(const std::string &nodes_str, int64_t version, b
       engine::Context ctx(srv_->storage);
       auto s = srv_->slot_migrator->ClearKeysOfSlotRanges(ctx, kDefaultNamespace, migrated_slot_ranges);
       if (!s.ok()) {
+        clear_ok = false;
         ERROR("failed to clear data of migrated slots: {}", s.ToString());
       }
     }
   }
-  // Clear migrated and imported slot info
-  migrated_slots_.clear();
+  // Clear migrated and imported slot info; keep reassigned migrated entries on batch failure so later updates retry.
+  if (clear_ok) {
+    migrated_slots_.clear();
+  } else {
+    std::erase_if(migrated_slots_, [this](const auto &entry) { return slots_nodes_[entry.first] == myself_; });
+  }
   imported_slots_.clear();
 
   return Status::OK();

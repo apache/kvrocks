@@ -1237,7 +1237,7 @@ func TestSlotMigrateCuckooFilter(t *testing.T) {
 
 		require.Equal(t, "OK", rdb0.Do(ctx, "clusterx", "migrate", slot, id1, "sync").Val())
 		require.Equal(t, "MBbloomCF", rdb1.Type(ctx, key).Val())
-		require.Equal(t, int64(1), rdb1.Do(ctx, "cf.add", key, "new-item").Val())
+		require.Equal(t, true, rdb1.Do(ctx, "cf.add", key, "new-item").Val())
 	})
 }
 
